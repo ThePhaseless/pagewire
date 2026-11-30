@@ -23,4 +23,4 @@ images:
   # (and drop imagePullPolicy: Always in deployment.yaml).
   # The device pod's probe, agent and fetch-blobs containers reuse this exact image string.
   - name: ghcr.io/thephaseless/pagewire
-    newTag: main@sha256:36a59754fe4d20cb634b3ccd37623de992f887948f4a7541a6b609d7de36d510
+    newTag: main@sha256:ec7f84de10ce2e42ba217409e6441e7c713e692535b6f21466cb7a90f85eb7de
