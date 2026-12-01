@@ -34,7 +34,7 @@ spec:
         - name: pagewire
           # Use main until the first release, then a version tag pinned by digest
           # (<version>@sha256:<digest>); kustomization.yaml sets the same tag.
-          image: ghcr.io/thephaseless/pagewire:main@sha256:36a59754fe4d20cb634b3ccd37623de992f887948f4a7541a6b609d7de36d510
+          image: ghcr.io/thephaseless/pagewire:main@sha256:ec7f84de10ce2e42ba217409e6441e7c713e692535b6f21466cb7a90f85eb7de
           # main moves with every push, and the device pod already pulls it Always, so
           # both run the same agent protocol. Drop this once the image is pinned as
           # <version>@sha256:<digest>.
