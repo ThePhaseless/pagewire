@@ -13,7 +13,7 @@
 # list is the union of that image's amd64 and arm64 package lists instead.
 
 # Upstreams are built by commit; the Renovate comment keeps the release tag or branch.
-ARG PAPPL_COMMIT=6db8e137557ad84662e78d24fdb2a591c621f4ac # renovate: datasource=github-tags depName=michaelrsweet/pappl currentValue=v1.4.12
+ARG PAPPL_COMMIT=33e5c2fd340d4b65631e60df235ae744551df8d5 # renovate: datasource=github-tags depName=michaelrsweet/pappl currentValue=v1.4.13
 ARG PAPPL_RETROFIT_COMMIT=9f0d34031e0a1c16acb58c2dffc1413bc8f6b497 # renovate: datasource=github-tags depName=OpenPrinting/pappl-retrofit currentValue=1.0b3
 ARG PS_PRINTER_APP_COMMIT=5ce06c52f8a3a00420587f885e7eb4a238d586ee # renovate: datasource=git-refs depName=https://github.com/OpenPrinting/ps-printer-app currentValue=master
 ARG HPLIP_PRINTER_APP_COMMIT=90478d9edd063df2756e1a1045aaf1bc4012e3f5 # renovate: datasource=git-refs depName=https://github.com/OpenPrinting/hplip-printer-app currentValue=master
