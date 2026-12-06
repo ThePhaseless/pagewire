@@ -278,6 +278,12 @@ func TestDevicePod(t *testing.T) {
 	}
 	queueURI := rep.Queues[0].PrinterURI
 	t.Logf("PAPPL queue: %s", queueURI)
+	// waitReport reads through Get-Printers. Get-Printer-Attributes, which the
+	// panel's watcher and the app's web pages use, runs pappl-retrofit's status
+	// callback, whose first run on a new queue puts the driver's defaults back.
+	if q, err := pappl.New(papplSystemURI).Printer(ctx, queueURI); err != nil || q.Caps.MediaDefault != want.Defaults.Media {
+		t.Errorf("get-printer-attributes: media-default %q, %v; want %s still set", q.Caps.MediaDefault, err, want.Defaults.Media)
+	}
 
 	sample, err := os.ReadFile("../../internal/printing/testdata/sample.pdf")
 	if err != nil {

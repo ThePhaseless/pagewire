@@ -801,6 +801,28 @@ func TestNormalizedDefaultSentOnce(t *testing.T) {
 	}
 }
 
+// pappl-retrofit's first status callback on a new queue, which the first
+// Get-Printer-Attributes runs (the panel's endpoint watcher sends one), puts
+// the driver's defaults back without an event. Reconcile lets it run before
+// it sets the defaults, so they survive it.
+func TestFirstStatusQueryKeepsDefaults(t *testing.T) {
+	fake, c := newSystem(t, papplfake.Options{Devices: hpDevices(), Drivers: hpDrivers, StatusResets: true})
+	w := want("P")
+	w.Defaults.Media = "na_letter_8.5x11in"
+	mustOK(t, reconcile(t, c, w, dev("ABC123", hpID)))
+	ps, err := c.Printers(ctx(t))
+	if err != nil || len(ps) != 1 {
+		t.Fatalf("Printers() = %+v, %v", ps, err)
+	}
+	p, err := c.Printer(ctx(t), ps[0].URI) // the panel's first status query
+	if err != nil || p.Caps.MediaDefault != w.Defaults.Media {
+		t.Errorf("Printer() media-default %q, %v; want %s", p.Caps.MediaDefault, err, w.Defaults.Media)
+	}
+	if r := reconcile(t, c, w, dev("ABC123", hpID)); len(r.Refused) != 0 || fake.SetCalls() != 1 {
+		t.Errorf("second reconcile refused %+v, Set-Printer-Attributes calls %d; want none and 1", r.Refused, fake.SetCalls())
+	}
+}
+
 // A failed Find-Devices is not a "not listed" answer, so it does not back off.
 func TestFindDevicesErrorNoBackoff(t *testing.T) {
 	fake := papplfake.New(papplfake.Options{Devices: hpDevices(), Drivers: hpDrivers})

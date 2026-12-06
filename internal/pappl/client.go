@@ -203,27 +203,43 @@ func (c *Client) Printers(ctx context.Context) ([]Printer, error) {
 	}
 	var out []Printer
 	for _, g := range rsp.AttrGroups() { // one printer group per queue
-		if g.Tag != goipp.TagPrinterGroup {
-			continue
+		if g.Tag == goipp.TagPrinterGroup {
+			out = append(out, parsePrinter(g.Attrs))
 		}
-		a := g.Attrs
-		p := Printer{
-			Name: First(a, "printer-name"), DeviceURI: First(a, AttrDeviceURI), Driver: First(a, AttrDriver),
-			Location: First(a, "printer-location"), Caps: ippcaps.Parse(a),
-			HoldNewJobs: slices.Contains(all(a, "printer-state-reasons"), "hold-new-jobs"),
-		}
-		if id := Ints(a, "printer-id"); len(id) > 0 {
-			p.ID = id[0]
-		}
-		for _, u := range all(a, "printer-uri-supported") {
-			if strings.HasPrefix(u, "ipp://") {
-				p.URI = u
-				break
-			}
-		}
-		out = append(out, p)
 	}
 	return out, nil
+}
+
+// Printer reads the queue at printerURI (Get-Printer-Attributes). Unlike
+// Get-Printers, PAPPL runs the driver's status callback first (at most once a
+// second, while the queue is idle), and pappl-retrofit's first one on a new
+// queue puts the driver's defaults back, sending no event.
+func (c *Client) Printer(ctx context.Context, printerURI string) (Printer, error) {
+	m := request(goipp.OpGetPrinterAttributes, "printer-uri", printerURI)
+	m.Operation.Add(keywords("requested-attributes", printerAttrs...))
+	rsp, err := do(ctx, printerURI, m)
+	if err != nil {
+		return Printer{}, fmt.Errorf("get-printer-attributes: %w", err)
+	}
+	return parsePrinter(rsp.Printer), nil
+}
+
+func parsePrinter(a goipp.Attributes) Printer {
+	p := Printer{
+		Name: First(a, "printer-name"), DeviceURI: First(a, AttrDeviceURI), Driver: First(a, AttrDriver),
+		Location: First(a, "printer-location"), Caps: ippcaps.Parse(a),
+		HoldNewJobs: slices.Contains(all(a, "printer-state-reasons"), "hold-new-jobs"),
+	}
+	if id := Ints(a, "printer-id"); len(id) > 0 {
+		p.ID = id[0]
+	}
+	for _, u := range all(a, "printer-uri-supported") {
+		if strings.HasPrefix(u, "ipp://") {
+			p.URI = u
+			break
+		}
+	}
+	return p
 }
 
 // FindDevices lists the devices the application's CUPS backends can see (PAPPL

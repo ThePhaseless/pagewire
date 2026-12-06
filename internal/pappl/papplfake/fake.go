@@ -88,6 +88,12 @@ type Options struct {
 	// MaxSubscriptions caps live subscriptions (0: 100, PAPPL's default); a
 	// Create above it answers client-error-ignored-all-subscriptions.
 	MaxSubscriptions int
+	// StatusResets makes the first Get-Printer-Attributes on each new queue
+	// put its defaults back to the Caps defaults before answering, emitting no
+	// event, as pappl-retrofit's first status callback does (_prStatus runs
+	// _prDriverSetup again for the installable options and stores the result
+	// with papplPrinterSetDriverData). Get-Printers runs no status callback.
+	StatusResets bool
 	// ReadBack maps a keyword default (media-default, sides-default,
 	// print-color-mode-default, print-quality-default,
 	// print-content-optimize-default, orientation-requested-default,
@@ -132,7 +138,8 @@ type job struct {
 
 type queue struct {
 	Printer
-	jobs []*job
+	jobs     []*job
+	statused bool // a Get-Printer-Attributes ran its status callback; see Options.StatusResets
 }
 
 // subscription is one ippget subscription; printer and job are 0 when it is
@@ -416,16 +423,9 @@ func (s *System) createPrinter(req, rsp *goipp.Message, fail failFunc) *goipp.Me
 	if !ok {
 		return fail(goipp.StatusErrorAttributesOrValues, "Driver '%s' cannot be used with this printer.", driver)
 	}
-	c := s.opts.Caps
 	q := &queue{Printer: Printer{
 		ID: s.nextID, Name: name, Resource: res, DeviceURI: uri, DeviceID: deviceID, Driver: driver,
-		Defaults: device.PrintSettings{
-			Media: c.MediaDefault, MediaSource: c.MediaSourceDefault, MediaType: c.MediaTypeDefault,
-			Sides: c.SidesDefault, ColorMode: c.ColorModeDefault, Quality: c.QualityDefault,
-			Resolution: c.ResolutionDefault, ContentOptimize: c.ContentOptimizeDefault,
-			Orientation: c.OrientationDefault, NumberUp: c.NumberUpDefault, PrintScaling: c.PrintScalingDefault,
-			OutputBin: c.OutputBinDefault, Finishings: c.FinishingsDefault,
-		},
+		Defaults: capsDefaults(s.opts.Caps),
 	}}
 	s.nextID++
 	if st, msg, bad := s.set(q, req.Printer); st != goipp.StatusOk {
@@ -437,6 +437,17 @@ func (s *System) createPrinter(req, rsp *goipp.Message, fail failFunc) *goipp.Me
 	s.emit(ippnotify.EventPrinterCreated, q, nil)
 	rsp.Printer.Add(goipp.MakeAttribute("printer-id", goipp.TagInteger, goipp.Integer(int32(q.ID)))) //nolint:gosec // small counter
 	return rsp
+}
+
+// capsDefaults are the defaults a new queue starts on.
+func capsDefaults(c device.PrinterCaps) device.PrintSettings {
+	return device.PrintSettings{
+		Media: c.MediaDefault, MediaSource: c.MediaSourceDefault, MediaType: c.MediaTypeDefault,
+		Sides: c.SidesDefault, ColorMode: c.ColorModeDefault, Quality: c.QualityDefault,
+		Resolution: c.ResolutionDefault, ContentOptimize: c.ContentOptimizeDefault,
+		Orientation: c.OrientationDefault, NumberUp: c.NumberUpDefault, PrintScaling: c.PrintScalingDefault,
+		OutputBin: c.OutputBinDefault, Finishings: c.FinishingsDefault,
+	}
 }
 
 // settable is what PAPPL's Set-Printer-Attributes accepts among the
@@ -584,6 +595,10 @@ func readBackField(d *device.PrintSettings, loc *string, name string) *string {
 func (s *System) printerOp(op goipp.Op, q *queue, req, rsp *goipp.Message, body io.Reader, host string, fail failFunc) *goipp.Message {
 	switch op {
 	case goipp.OpGetPrinterAttributes:
+		if s.opts.StatusResets && !q.statused {
+			q.Defaults = capsDefaults(s.opts.Caps)
+		}
+		q.statused = true
 		rsp.Printer = append(rsp.Printer, s.printerAttrs(q, host)...)
 	case goipp.OpSetPrinterAttributes:
 		var names []string

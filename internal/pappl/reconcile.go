@@ -171,6 +171,14 @@ func reconcileQueue(ctx context.Context, c *Client, printers []Printer, want dev
 	if keep.URI == "" {
 		return failed(want, "printer "+want.Name+" has no ipp:// printer-uri-supported")
 	}
+	// Read the queue itself before setting defaults: Get-Printer-Attributes runs
+	// pappl-retrofit's first status callback, which puts the driver's defaults
+	// back without an event, so a Set sent before it would be lost silently.
+	p, err := c.Printer(ctx, keep.URI)
+	if err != nil {
+		return failed(want, err.Error())
+	}
+	keep = &p
 
 	r := device.QueueResult{ID: want.ID, State: device.QueueOK, PrinterURI: keep.URI, DeviceURI: dev.URI}
 	r.Warnings, r.Refused = setDefaults(ctx, c, keep, want)
