@@ -120,6 +120,7 @@ export function createEventStore(opts: StoreOptions = {}) {
       if (source === es) source = null;
       set({ connected: false });
       if (!running) return;
+      // shortcut: an unreachable panel announces nothing when it is back; the browser has no event for it
       timer = setTimeout(connect, backoff);
       backoff = Math.min(backoff * 2, maxBackoff);
     };

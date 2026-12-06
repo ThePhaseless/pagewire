@@ -1,0 +1,36 @@
+{
+  "services": [
+    {
+      "name": "sim-printer-0",
+      "kind": "sim-printer",
+      "env": {
+        "LOCATION": "Living room",
+        "NAME": "Living room printer",
+        "PORT": "8631"
+      },
+      "hash": "1c77f04c710df91f6df2ee85cb7b6986a8c8cdae3951162724621700f1e48ce0",
+      "printers": [
+        "printer"
+      ],
+      "scanners": []
+    },
+    {
+      "name": "airsane",
+      "kind": "airsane",
+      "env": {
+        "PORT": "8090"
+      },
+      "hash": "bd4640b9ff64bfff4091b8c133ba0253c7d9ba73bfc702744c34085377f19de7",
+      "printers": [],
+      "scanners": [
+        "scanner"
+      ]
+    }
+  ],
+  "files": {
+    "/run/pagewire/airsane/access.conf": "# Empty: access from anywhere (see SECURITY.md).\n",
+    "/run/pagewire/airsane/ignore.conf": "escl:.*\nairscan:.*\n",
+    "/run/pagewire/airsane/options.conf": "# AirSane per-device options; none are needed.\n",
+    "/run/pagewire/sane.d/dll.conf": "test\n"
+  }
+}

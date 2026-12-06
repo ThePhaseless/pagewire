@@ -741,3 +741,80 @@ func TestServiceLegacyMetaWithoutScanner(t *testing.T) {
 		t.Fatalf("legacy scan = %+v, %v; want loaded with scanner \"\"", got, err)
 	}
 }
+
+// busyRecorder is an Options.Busy fake: it counts the scans running per
+// scanner and how often each done ran.
+type busyRecorder struct {
+	mu      sync.Mutex
+	running map[string]int
+	calls   int
+}
+
+func (b *busyRecorder) busy(id string) func() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running == nil {
+		b.running = map[string]int{}
+	}
+	b.running[id]++
+	b.calls++
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.running[id]--
+	}
+}
+
+func (b *busyRecorder) state(id string) (running, calls int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.running[id], b.calls
+}
+
+// TestServiceBusyHook holds the scanner busy while a scan runs and releases it
+// when the scan completes, fails or is canceled, before its final event.
+func TestServiceBusyHook(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		setup func(h *harness)
+		end   func(t *testing.T, h *harness, id string)
+	}{
+		{
+			name: "completed", state: ScanCompleted, setup: func(h *harness) { h.scan.gate = make(chan struct{}) },
+			end: func(t *testing.T, h *harness, _ string) { close(h.scan.gate) },
+		},
+		{
+			name: "failed", state: ScanFailed, setup: func(h *harness) { h.scan.gate, h.scan.failAt = make(chan struct{}), 1 },
+			end: func(t *testing.T, h *harness, _ string) { close(h.scan.gate) },
+		},
+		{
+			name: "canceled", state: ScanCanceled, setup: func(h *harness) { h.scan.gate = make(chan struct{}) },
+			end: func(t *testing.T, h *harness, id string) {
+				if _, err := h.svc.Cancel(id); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 1)
+			tc.setup(h)
+			b := &busyRecorder{}
+			h.svc = New(Options{Dir: h.dir, Scanner: func(string) Scanner { return h.scan }, Events: h.events, Now: h.clock.Now, Busy: b.busy})
+			sc, err := h.svc.Start(Settings{Scanner: "s1", Source: "adf", Resolution: 150, ColorMode: "color", Format: "jpeg"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.wait(t, sc.ID, ScanScanning) // run has started
+			if running, calls := b.state("s1"); running != 1 || calls != 1 {
+				t.Fatalf("while scanning: running %d, calls %d; want 1, 1", running, calls)
+			}
+			tc.end(t, h, sc.ID)
+			h.wait(t, sc.ID, tc.state)
+			if running, calls := b.state("s1"); running != 0 || calls != 1 {
+				t.Fatalf("after %s: running %d, calls %d; want 0, 1", tc.state, running, calls)
+			}
+		})
+	}
+}

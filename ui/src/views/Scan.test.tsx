@@ -705,6 +705,38 @@ describe("Scan view", () => {
     expect(disabled(scanButton())).toBe(true);
   });
 
+  test("a scanner refused for a restart cannot scan until it restarts", async () => {
+    await renderScan({
+      ...ready,
+      workloads: [
+        {
+          node: "",
+          phase: "running",
+          mode: "usb",
+          message: "",
+          advertised: [],
+          blobs: [],
+          restarts: [
+            {
+              scope: "airsane",
+              reason: "the bound scanner nodes changed",
+              since: "2026-11-24T17:00:00Z",
+              deadline: "2026-11-24T17:30:00Z",
+              held: [],
+              refused: [],
+              scanners: ["hp"],
+              waiting: [],
+              unfollowed: [],
+            },
+          ],
+        },
+      ],
+    });
+    await waitFor(() => expect(selected("Resolution")).toBe("75 dpi"));
+    expect(screen.getByText("Restarting soon; scanning resumes after the restart")).toBeTruthy();
+    expect(disabled(scanButton())).toBe(true);
+  });
+
   test("a running scan can be canceled and stays listed as canceled", async () => {
     scans = [scan({ state: "scanning", pages: 1 })];
     await renderScan(ready);

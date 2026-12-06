@@ -181,6 +181,24 @@ func TestUniquePorts(t *testing.T) {
 	}
 }
 
+// The device container gives the PAPPL families PAGEWIRE_IPP_PORT plus their
+// index in catalog order, so the catalog ports must be 8001..8005 in that order.
+func TestPAPPLPortOrder(t *testing.T) {
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, p := range c.Printers {
+		if p.App != "" {
+			got = append(got, p.Port)
+		}
+	}
+	if want := []int{8001, 8002, 8003, 8004, 8005}; !slices.Equal(got, want) {
+		t.Errorf("PAPPL ports %v, want %v", got, want)
+	}
+}
+
 // The config file's enums and the catalog must not drift apart.
 func TestConfigEnumsInCatalog(t *testing.T) {
 	c, err := Load()

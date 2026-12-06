@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -21,13 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
-
 	"github.com/ThePhaseless/pagewire/internal/api"
 	"github.com/ThePhaseless/pagewire/internal/apitypes"
-	"github.com/ThePhaseless/pagewire/internal/backend/docker"
-	"github.com/ThePhaseless/pagewire/internal/backend/k8s"
+	"github.com/ThePhaseless/pagewire/internal/backend/devices"
 	"github.com/ThePhaseless/pagewire/internal/backend/sim"
 	"github.com/ThePhaseless/pagewire/internal/catalog"
 	"github.com/ThePhaseless/pagewire/internal/config"
@@ -42,10 +37,10 @@ import (
 )
 
 const (
-	saNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
-	noUSBResource   = "USB printers and scanners need a USB resource (set --usb-resource)"
-	migrationItem   = "config-migration"
-	lastGoodName    = "pagewire.last-good.yaml"
+	migrationItem = "config-migration"
+	lastGoodName  = "pagewire.last-good.yaml"
+	tokenItem     = "agent-token"
+	noAgentToken  = "set PAGEWIRE_AGENT_TOKEN or PAGEWIRE_AGENT_TOKEN_FILE (at least 32 characters) on the panel and every device container" //nolint:gosec // a hint, not a credential
 	// The print handler streams the upload to the printer inside the request,
 	// and only SSE and downloads lift the write deadline, so it must cover a
 	// full upload (up to 500 MiB) plus the IPP submit on a slow link.
@@ -56,57 +51,29 @@ const (
 type serveFlags struct {
 	listen, internalListen, configPath, dataDir string
 	backend, simDevice, esclClient, logLevel    string
-	namespace, owner, usbResource, blobPVC      string
-	agentURL, registry, tag, uiDir              string
-	allowedHosts, proxySecretHeader             string
+	uiDir, allowedHosts, proxySecretHeader      string
 	proxySecretFile, simScanDelay               string
-	dockerHost, dockerContainer, hostIP         string
+	agentTokenFile                              string
 	proxySecret                                 string // from PAGEWIRE_PROXY_SECRET or the file; never a flag
+	agentToken                                  string // from PAGEWIRE_AGENT_TOKEN or the file; never a flag
 	internalListenSet                           bool
 	scanDelay                                   time.Duration // parsed --sim-scan-delay
 }
 
-// simAllowedHosts is the sim backend's default Host allowlist.
-var simAllowedHosts = []string{"localhost", "127.0.0.1", "[::1]"}
+// loopbackHosts is the default Host allowlist.
+var loopbackHosts = []string{"localhost", "127.0.0.1", "[::1]"}
 
-// The Engine socket and the files that mark a container; vars so tests can
-// point them at temp files.
-var (
-	dockerSocket     = "/var/run/docker.sock"
-	containerMarkers = []string{"/.dockerenv", "/run/.containerenv"}
-)
+// The files that mark a container; a var so tests can point it at temp files.
+var containerMarkers = []string{"/.dockerenv", "/run/.containerenv"}
 
-// defaultBackend picks --backend's default: k8s inside Kubernetes; docker in a
-// container with DOCKER_HOST set or the Engine socket mounted; else sim. A host
-// shell's DOCKER_HOST (rootless Docker, colima) alone does not pick docker.
+// defaultBackend picks --backend's default: devices inside a container
+// (Docker, Podman or Kubernetes), else sim.
 func defaultBackend() string {
-	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
-		return controller.BackendK8s
-	}
-	inContainer := slices.ContainsFunc(containerMarkers, func(m string) bool { _, err := os.Stat(m); return err == nil })
-	if inContainer {
-		if _, err := os.Stat(dockerSocket); err == nil || os.Getenv("DOCKER_HOST") != "" {
-			return controller.BackendDocker
-		}
+	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" ||
+		slices.ContainsFunc(containerMarkers, func(m string) bool { _, err := os.Stat(m); return err == nil }) {
+		return controller.BackendDevices
 	}
 	return controller.BackendSim
-}
-
-// dockerAgentURL is the agent's control-plane URL on the docker backend: the
-// explicit --agent-url, else http://<internal listen host>:<port>, with
-// 127.0.0.1 for an empty or unspecified host (the agent shares the host network).
-func dockerAgentURL(explicit, internalListen string) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
-	host, port, err := net.SplitHostPort(internalListen)
-	if err != nil || port == "" {
-		return "", fmt.Errorf("--internal-listen %q: want host:port to derive --agent-url", internalListen)
-	}
-	if a, err := netip.ParseAddr(host); host == "" || (err == nil && a.IsUnspecified()) {
-		host = "127.0.0.1"
-	}
-	return "http://" + net.JoinHostPort(host, port), nil
 }
 
 func parseServeFlags(args []string) (serveFlags, error) {
@@ -118,8 +85,8 @@ func parseServeFlags(args []string) (serveFlags, error) {
 	if fl.NArg() > 0 {
 		return f, fmt.Errorf("serve takes no arguments, got %q", fl.Args())
 	}
-	if f.backend != controller.BackendK8s && f.backend != controller.BackendDocker && f.backend != controller.BackendSim {
-		return f, fmt.Errorf("--backend must be k8s, docker or sim, got %q", f.backend)
+	if f.backend != controller.BackendDevices && f.backend != controller.BackendSim {
+		return f, fmt.Errorf("--backend must be devices or sim, got %q", f.backend)
 	}
 	if f.esclClient != "mfp" && f.esclClient != "xml" {
 		return f, fmt.Errorf("--escl-client must be mfp or xml, got %q", f.esclClient)
@@ -141,6 +108,9 @@ func parseServeFlags(args []string) (serveFlags, error) {
 		return f, err
 	}
 	f.proxySecret = secret
+	if f.agentToken, err = readAgentToken(os.Getenv("PAGEWIRE_AGENT_TOKEN"), f.agentTokenFile); err != nil {
+		return f, err
+	}
 	return f, setLogLevel(f.logLevel)
 }
 
@@ -200,10 +170,26 @@ func readProxySecret(fromEnv, file string) (string, error) {
 	return secret, nil
 }
 
-// allowedHostsFor is the Host allowlist for --allowed-hosts: the backend's
-// default when empty (sim: loopback names; docker: loopback names plus hostIP;
-// k8s: no check), none for "*", else the comma-separated names.
-func allowedHostsFor(backend, value, hostIP string) []string {
+// readAgentToken takes the agent token from the environment or a file, never
+// both. An unset or empty token is "", which serve reports as the agent-token
+// reconcile item.
+func readAgentToken(fromEnv, file string) (string, error) {
+	if file == "" {
+		return strings.TrimSpace(fromEnv), nil
+	}
+	if fromEnv != "" {
+		return "", errors.New("set PAGEWIRE_AGENT_TOKEN or --agent-token-file, not both")
+	}
+	b, err := os.ReadFile(file) //nolint:gosec // the operator names the token file
+	if err != nil {
+		return "", fmt.Errorf("--agent-token-file: %w", err)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// allowedHostsFor is the Host allowlist for --allowed-hosts: loopback names
+// when empty, none for "*", else the comma-separated names.
+func allowedHostsFor(value string) []string {
 	if strings.TrimSpace(value) == "*" {
 		return nil
 	}
@@ -216,16 +202,7 @@ func allowedHostsFor(backend, value, hostIP string) []string {
 	if len(hosts) > 0 {
 		return hosts
 	}
-	switch backend {
-	case controller.BackendSim:
-		return simAllowedHosts
-	case controller.BackendDocker:
-		if hostIP == "" || slices.Contains(simAllowedHosts, hostIP) {
-			return simAllowedHosts
-		}
-		return append(slices.Clone(simAllowedHosts), hostIP)
-	}
-	return nil
+	return loopbackHosts
 }
 
 // serveFlagSet defines serve's flags into f, with usage written to out.
@@ -236,24 +213,16 @@ func serveFlagSet(f *serveFlags, out io.Writer) *flag.FlagSet {
 	fl.StringVar(&f.internalListen, "internal-listen", env("PAGEWIRE_INTERNAL_LISTEN", ":8081"), "agent listen address (env PAGEWIRE_INTERNAL_LISTEN)")
 	fl.StringVar(&f.configPath, "config", env("PAGEWIRE_CONFIG", "/data/pagewire.yaml"), "config file (env PAGEWIRE_CONFIG)")
 	fl.StringVar(&f.dataDir, "data-dir", env("PAGEWIRE_DATA_DIR", "/data"), "data directory (env PAGEWIRE_DATA_DIR)")
-	fl.StringVar(&f.backend, "backend", env("PAGEWIRE_BACKEND", defaultBackend()), "k8s, docker or sim (env PAGEWIRE_BACKEND)")
+	fl.StringVar(&f.backend, "backend", env("PAGEWIRE_BACKEND", defaultBackend()), "devices or sim (env PAGEWIRE_BACKEND; default devices inside a container, else sim)")
 	fl.StringVar(&f.simDevice, "sim-device", env("PAGEWIRE_SIM_DEVICE", "ippusb-mfp"), "sim USB devices: a fixture such as ippusb-mfp or office, or none (env PAGEWIRE_SIM_DEVICE)")
 	// hidden test seam (e2e scan cancel): sim backend only, holds each scanned page this long
 	fl.StringVar(&f.simScanDelay, "sim-scan-delay", env("PAGEWIRE_SIM_SCAN_DELAY", "0s"), "")
 	fl.StringVar(&f.esclClient, "escl-client", env("PAGEWIRE_ESCL_CLIENT", "mfp"), "mfp or xml (env PAGEWIRE_ESCL_CLIENT)")
 	fl.StringVar(&f.logLevel, "log-level", env("PAGEWIRE_LOG_LEVEL", "info"), "debug, info, warn or error (env PAGEWIRE_LOG_LEVEL)")
-	fl.StringVar(&f.namespace, "k8s-namespace", env("PAGEWIRE_K8S_NAMESPACE", ""), "namespace (env PAGEWIRE_K8S_NAMESPACE; default: the service account's)")
-	fl.StringVar(&f.owner, "k8s-owner", env("PAGEWIRE_K8S_OWNER", "pagewire"), "owner Deployment (env PAGEWIRE_K8S_OWNER)")
-	fl.StringVar(&f.usbResource, "usb-resource", env("PAGEWIRE_USB_RESOURCE", ""), "USB extended resource, e.g. devic.es/printer (env PAGEWIRE_USB_RESOURCE)")
-	fl.StringVar(&f.blobPVC, "blob-pvc", env("PAGEWIRE_BLOB_PVC", "pagewire-blobs"), "blob PVC (env PAGEWIRE_BLOB_PVC)")
-	fl.StringVar(&f.agentURL, "agent-url", env("PAGEWIRE_AGENT_URL", ""), "control-plane URL for the agent (env PAGEWIRE_AGENT_URL; default k8s: http://pagewire.<ns>.svc:8081; docker: http://<internal host or 127.0.0.1>:<internal port>)")
-	fl.StringVar(&f.dockerHost, "docker-host", env("DOCKER_HOST", ""), "docker: Engine API address, unix:// or tcp:// (env DOCKER_HOST; default unix:///var/run/docker.sock)")
-	fl.StringVar(&f.dockerContainer, "docker-container", env("PAGEWIRE_DOCKER_CONTAINER", docker.DefaultContainer), "docker: the control plane's container, whose image the probe and agent run (env PAGEWIRE_DOCKER_CONTAINER)")
-	fl.StringVar(&f.hostIP, "host-ip", env("PAGEWIRE_HOST_IP", ""), "docker: the address the device serves on (env PAGEWIRE_HOST_IP; default the default route's source address)")
-	fl.StringVar(&f.registry, "image-registry", env("PAGEWIRE_IMAGE_REGISTRY", "ghcr.io/thephaseless"), "image registry (env PAGEWIRE_IMAGE_REGISTRY)")
-	fl.StringVar(&f.tag, "image-tag", env("PAGEWIRE_IMAGE_TAG", k8s.ImageTag(version)), "device and driver image tag (env PAGEWIRE_IMAGE_TAG)")
+	fl.StringVar(&f.agentTokenFile, "agent-token-file", env("PAGEWIRE_AGENT_TOKEN_FILE", ""),
+		"devices: file holding the device containers' agent token; or set env PAGEWIRE_AGENT_TOKEN, not both (env PAGEWIRE_AGENT_TOKEN_FILE)")
 	fl.StringVar(&f.allowedHosts, "allowed-hosts", env("PAGEWIRE_ALLOWED_HOSTS", ""),
-		"comma-separated host names the UI and API answer; others get 421. * turns the check off (env PAGEWIRE_ALLOWED_HOSTS; default: localhost,127.0.0.1,[::1] with the sim backend, those plus the host IP with docker, no check with k8s)")
+		"comma-separated host names the UI and API answer; others get 421. * turns the check off (env PAGEWIRE_ALLOWED_HOSTS; default: localhost,127.0.0.1,[::1])")
 	fl.StringVar(&f.proxySecretHeader, "proxy-secret-header", env("PAGEWIRE_PROXY_SECRET_HEADER", api.DefaultProxySecretHeader),
 		"header that must carry the proxy secret on /api/ requests (env PAGEWIRE_PROXY_SECRET_HEADER)")
 	fl.StringVar(&f.proxySecretFile, "proxy-secret-file", env("PAGEWIRE_PROXY_SECRET_FILE", ""),
@@ -272,7 +241,7 @@ func serveFlagSet(f *serveFlags, out io.Writer) *flag.FlagSet {
 		})
 		_, _ = fmt.Fprintln(fl.Output(), "environment only:\n"+
 			"  PAGEWIRE_PROXY_SECRET\tproxy secret (see --proxy-secret-file)\n"+
-			"  PAGEWIRE_IMAGE_OVERRIDES\tper-image references, e.g. device=<ref>,driver-ps=<ref>; keys: pagewire, device, driver-ps, driver-hplip, driver-gutenprint, driver-ghostscript, driver-legacy")
+			"  PAGEWIRE_AGENT_TOKEN\tagent token, at least 32 characters (see --agent-token-file)")
 	}
 	return fl
 }
@@ -289,11 +258,6 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 	// Everything below stops when serve returns, also on a listen error.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Checked before anything starts, whatever the backend.
-	overrides, err := k8s.ParseOverrides(os.Getenv("PAGEWIRE_IMAGE_OVERRIDES"))
-	if err != nil {
-		return fmt.Errorf("PAGEWIRE_IMAGE_OVERRIDES: %w", err)
-	}
 	uiFS, err := uiFiles(f.uiDir)
 	if err != nil {
 		return err
@@ -308,24 +272,14 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 
 	var backend device.Backend
 	var simBackend *sim.Backend
-	var dockerBackend *docker.Backend
-	usbAvailable, usbUnavailable := f.usbResource != "", ""
-	switch f.backend {
-	case controller.BackendK8s:
-		if backend, err = newK8sBackend(f, overrides); err != nil {
-			return err
-		}
-		if !usbAvailable {
-			usbUnavailable = noUSBResource
-		}
-	case controller.BackendDocker:
-		if dockerBackend, err = newDockerBackend(f, overrides); err != nil {
-			return err
-		}
-		backend = dockerBackend
-		// The backend's USB gate covers a host without a printer.
+	var devicesBackend *devices.Backend
+	var usbAvailable bool
+	if f.backend == controller.BackendDevices {
+		devicesBackend = devices.New(nil)
+		backend = devicesBackend
+		// Setup counts the reporting device containers.
 		usbAvailable = true
-	default:
+	} else {
 		simBackend = sim.New(sim.Options{Fixture: f.simDevice, DataDir: f.dataDir, ScanDelay: f.scanDelay})
 		backend = simBackend
 		usbAvailable = f.simDevice != "none"
@@ -334,7 +288,7 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 	hub := api.NewHub()
 	ctrl := controller.New(controller.Options{
 		Backend: backend, BackendName: f.backend,
-		USBAvailable: usbAvailable, USBUnavailable: usbUnavailable,
+		USBAvailable: usbAvailable,
 		Scanner: func(url string) controller.ScannerObserver {
 			s, err := newScanner(url)
 			if err != nil {
@@ -346,9 +300,7 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 	})
 	if simBackend != nil {
 		simBackend.SetReporter(ctrl.AgentReport)
-		// The sim devices live in this process; stop them on the way out. Never
-		// on k8s or docker, where Apply(nil) deletes the device workload, which
-		// keeps serving the LAN across control-plane restarts.
+		// The sim devices live in this process; stop them on the way out.
 		defer func() {
 			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 			defer cancel()
@@ -356,6 +308,16 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 				slog.Warn("stop simulated devices", "err", err)
 			}
 		}()
+	}
+
+	agent := api.Agent{Report: ctrl.AgentReport}
+	if devicesBackend != nil {
+		devicesBackend.SetReporter(ctrl.AgentReport)
+		agent = api.Agent{Report: devicesBackend.Report, Token: f.agentToken}
+		if len(f.agentToken) < api.MinAgentToken {
+			slog.Error("no usable agent token: device containers cannot report", "hint", noAgentToken)
+			ctrl.SetReconcileItem(tokenItem, false, noAgentToken)
+		}
 	}
 
 	checkDataDir(f.dataDir, ctrl)
@@ -397,6 +359,7 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 		},
 		Events:  scanIn,
 		Context: ctx,
+		Busy:    func(id string) func() { return ctrl.Busy(device.ActivityScan, id) },
 	})
 
 	// One store for the API and the v1 rewrite: every write is migrated to v2
@@ -437,18 +400,6 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 		LastGoodPath: filepath.Join(f.dataDir, lastGoodName),
 	}
 
-	// shortcut: the docker allowlist takes the host IP once at start, so a DHCP
-	// change (or a route lookup that fell back to 127.0.0.1) needs a restart or
-	// --allowed-hosts/--host-ip; upgrade to a per-request check if that bites.
-	hostIP := f.hostIP
-	if dockerBackend != nil && hostIP == "" && strings.TrimSpace(f.allowedHosts) == "" {
-		hostIP = dockerBackend.HostIP(ctx)
-	}
-
-	var tokens device.AgentTokenSource
-	if ts, ok := backend.(device.AgentTokenSource); ok {
-		tokens = ts
-	}
 	public, internal := api.New(api.Deps{
 		Store:       st,
 		Check:       check,
@@ -460,14 +411,16 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 		PrinterCaps: func(id string) (device.PrinterCaps, bool) { return printerCaps(ctrl.Current(), id) },
 		Scans:       scanAdapter{Service: scans, status: ctrl.Current, newScanner: newScanner},
 		ScanEvents:  scanEvents,
-		Agent:       api.Agent{Report: ctrl.AgentReport, Tokens: tokens},
+		Agent:       agent,
 		UI:          uiFS,
 		Hub:         hub,
 		OnJob:       ctrl.Refresh,
 		Ready:       ready.Load,
 		BaseContext: ctx,
+		Busy:        ctrl.Busy,
+		Refuse:      ctrl.Refuse,
 
-		AllowedHosts:      allowedHostsFor(f.backend, f.allowedHosts, hostIP),
+		AllowedHosts:      allowedHostsFor(f.allowedHosts),
 		ProxySecret:       f.proxySecret,
 		ProxySecretHeader: f.proxySecretHeader,
 	})
@@ -486,10 +439,6 @@ func serve(ctx context.Context, args []string, onListen func(public, internal ne
 		}
 	}
 	wg.Go(func() { ctrl.Run(ctx) })
-	if dockerBackend != nil {
-		// The worker stops with ctx and never tears the device containers down.
-		wg.Go(func() { dockerBackend.Run(ctx) })
-	}
 	wg.Go(func() { scans.RunJanitor(ctx) })
 	defer func() { cancel(); wg.Wait() }()
 
@@ -570,50 +519,6 @@ func uiFiles(dir string) (fs.FS, error) {
 		return os.DirFS(dir), nil
 	}
 	return fs.Sub(ui.Dist, "dist")
-}
-
-func newK8sBackend(f serveFlags, overrides map[string]string) (*k8s.Backend, error) {
-	ns := f.namespace
-	if ns == "" {
-		b, err := os.ReadFile(saNamespaceFile)
-		if err != nil {
-			return nil, fmt.Errorf("--k8s-namespace not set and no service-account namespace: %w", err)
-		}
-		ns = strings.TrimSpace(string(b))
-	}
-	agentURL := f.agentURL
-	if agentURL == "" {
-		agentURL = "http://pagewire." + ns + ".svc:8081"
-	}
-	rc, err := rest.InClusterConfig()
-	if err != nil {
-		return nil, fmt.Errorf("kubernetes in-cluster config: %w", err)
-	}
-	client, err := kubernetes.NewForConfig(rc)
-	if err != nil {
-		return nil, fmt.Errorf("kubernetes client: %w", err)
-	}
-	return k8s.New(client, k8s.Params{
-		Namespace: ns, Owner: k8s.Owner{Name: f.owner},
-		Registry: f.registry, Tag: f.tag, Overrides: overrides,
-		AgentURL: agentURL, USBResource: f.usbResource, BlobPVC: f.blobPVC,
-	}), nil
-}
-
-func newDockerBackend(f serveFlags, overrides map[string]string) (*docker.Backend, error) {
-	agentURL, err := dockerAgentURL(f.agentURL, f.internalListen)
-	if err != nil {
-		return nil, err
-	}
-	eng, err := docker.NewClient(f.dockerHost)
-	if err != nil {
-		return nil, fmt.Errorf("docker client: %w", err)
-	}
-	return docker.New(eng, docker.Params{
-		Registry: f.registry, Tag: f.tag, Overrides: overrides,
-		AgentURL: agentURL, Container: f.dockerContainer, HostIP: f.hostIP,
-		TokenFile: filepath.Join(f.dataDir, "agent-token"), SysRoot: "/sys",
-	}), nil
 }
 
 // migrateAdapter is the store's normaliser: config.Migrate without its bool.

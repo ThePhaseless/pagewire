@@ -74,6 +74,9 @@ func (s *server) print(w http.ResponseWriter, r *http.Request) {
 		printerError(w, err)
 		return
 	}
+	if s.refused(w, device.ActivityUpload, printerID) {
+		return
+	}
 	limitMiB := s.d.Config().Print.MaxUploadMiB
 	body := &limitedBody{r: http.MaxBytesReader(w, r.Body, int64(limitMiB)<<20)}
 
@@ -178,7 +181,9 @@ func (s *server) print(w http.ResponseWriter, r *http.Request) {
 		doc = converted
 	}
 	name := jobName(file.FileName())
+	done := s.busy(device.ActivityUpload, printerID)
 	id, err := printer.Submit(r.Context(), name, userName(r), target, doc, opts)
+	done()
 	if err != nil {
 		if body.tooLarge(err) {
 			tooLarge(w, limitMiB)
@@ -413,6 +418,7 @@ func (s *server) watchJob(p Printer, last apitypes.Job) {
 		}
 	}()
 	poll := func() {
+		// shortcut: printers without job notifications send nothing; none would make it reactive short of notifications on those printers
 		ticker = time.NewTicker(s.d.JobPollInterval)
 		tick = ticker.C
 	}

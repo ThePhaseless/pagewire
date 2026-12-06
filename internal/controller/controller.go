@@ -2,16 +2,21 @@
 // observations into the desired device workloads (one device.Spec per node),
 // applies them, and aggregates everything into the API's Status and Setup DTOs.
 //
-// The loop steps on events (config, changed agent reports, backend
-// notifications, endpoint watchers, Refresh) and at the deadlines its time
-// rules record (wakeAt); it has no periodic tick. The endpoint watchers
-// re-query each printer and scanner every endpointPoll and wake the loop
-// only when the answer differs from the last step's (watchers.go).
+// The loop steps on events (config, changed agent reports, endpoint
+// watchers, Refresh) and at the deadlines its time rules record (wakeAt); it
+// has no periodic tick. The endpoint watchers re-query each printer and
+// scanner every endpointPoll and wake the loop only when the answer differs
+// from the last step's (watchers.go).
+//
+// The device containers get their specs through the agent long-poll
+// (DesiredState.Spec) along with the panel's work in flight (Busy) and the
+// Detect counter (Recheck); they restart on their own once idle and report
+// the pending restarts (Drains), which Status shows and Refuse turns into 503s.
 //
 // Concurrency: the loop is one goroutine. It holds mu only to read or write
-// its own fields, never across a backend call (USBNodes, Observe, Apply,
-// SetUSBDevices, RestartPod) or a printer or scanner query. AgentReport never
-// calls the backend, and holds a long-poll without holding mu.
+// its own fields, never across a backend call (USBNodes, Observe, Apply) or a
+// printer or scanner query. AgentReport never calls the backend, and holds a
+// long-poll without holding mu.
 package controller
 
 import (
@@ -57,10 +62,10 @@ type ScannerObserver interface {
 // Options configure New.
 type Options struct {
 	Backend        device.Backend
-	BackendName    string           // BackendK8s, BackendDocker or BackendSim
+	BackendName    string           // BackendDevices or BackendSim
 	Catalog        *catalog.Catalog // nil: catalog.Default()
-	USBAvailable   bool             // k8s: --usb-resource set; docker: always; sim: --sim-device != none
-	USBUnavailable string           // k8s without --usb-resource: why usb entries cannot run; else ""
+	USBAvailable   bool             // sim: --sim-device != none; devices: see Setup, which also counts reporting device containers
+	USBUnavailable string           // why usb entries cannot run; else ""
 	Printer        func(uri string) PrinterObserver
 	Scanner        func(url string) ScannerObserver
 	Publish        func(apitypes.Status) // optional; called (without locks) when Status changes
@@ -77,13 +82,6 @@ type reportState struct {
 	r       device.AgentReport
 	at      time.Time // when it arrived
 	firstAt time.Time // the first report of r.PodUID
-}
-
-// lossState is one entry's replug restart key (A8): key is lossKey's result,
-// since when it was first seen, restartedKey the key RestartPod was last called for.
-type lossState struct {
-	workload, key, restartedKey string
-	since                       time.Time
 }
 
 // scanCaps is a cached ScannerObserver.Capabilities result.
@@ -118,16 +116,13 @@ type Controller struct {
 	applied     bool              // a successful Apply of appliedHash happened
 	appliedHash string            // combined hash (combinedHash) of the applied specs
 	appliedBy   map[string]string // workload -> spec hash of the last successful Apply
-	failed      bool              // the last Apply (of failHash, at failAt) failed: failMsg for every workload, or failW per workload
+	failed      bool              // the last Apply (of failHash, at failAt) failed: failMsg for every workload
 	failHash    string
 	failAt      time.Time
 	failMsg     string
 	failCount   int                 // consecutive failed Applies of failHash
-	failW       map[string]string   // workload -> its Apply error, from device.WorkloadErrors
 	failLogged  string              // the last Apply error logged, so a failure that repeats on each retry logs once
-	nodesFailed bool                // the nodes reconcile item is false
-	nodesBlip   bool                // the node list failed transiently (logged once per streak)
-	blipCount   int                 // consecutive steps with a node-list blip or an Observe error
+	obsFails    int                 // consecutive steps with a node-list or Observe error
 	itemsFailed map[string]bool     // workload items last set false
 	caps        map[string]scanCaps // scanner caps by eSCL URL
 	next        time.Time           // the last step's earliest recorded deadline, zero none
@@ -144,18 +139,19 @@ type Controller struct {
 	appliedEtag string
 	cfgErrors   []config.FieldError
 	changedAt   time.Time
-	reports     map[string]*reportState    // by workload
-	reported    map[string]bool            // workloads that reported since start; never pruned
-	idCache     map[device.USBKey]string   // IEEE-1284 device ID of every device a probe read one for
-	loss        map[string]*lossState      // by entry id
-	eulaTexts   map[string]device.EULAText // latest agent EULA text by id; in memory only
-	workloads   []string                   // the last step's workload set
-	alias       string                     // the node the legacy unpinned workload "" stands for (legacyAlias), "" none
-	specs       map[string]*device.Spec    // desired spec by workload
-	placed      map[string]catalog.Placed  // entry id -> its device (bound now or sticky), DeviceID filled
-	detectAt    time.Time                  // the last Detect that restarted pods
-	status      apitypes.Status            // the loop's parts of Status
-	published   apitypes.Status            // the last Status sent to Publish and subscribers
+	reports     map[string]*reportState            // by workload
+	reported    map[string]bool                    // workloads that reported since start; never pruned
+	idCache     map[device.USBKey]string           // IEEE-1284 device ID of every device a probe read one for
+	eulaTexts   map[string]device.EULAText         // latest agent EULA text by id; in memory only
+	workloads   []string                           // the last step's workload set
+	specs       map[string]*device.Spec            // desired spec by workload
+	placed      map[string]catalog.Placed          // entry id -> its device (bound now or sticky), DeviceID filled
+	detectAt    time.Time                          // the last Detect that bumped recheck
+	recheck     uint64                             // DesiredState.Recheck, bumped by Detect
+	busy        map[string]map[device.Activity]int // workload -> panel work in flight (Busy) -> count
+	usbFailed   map[string]bool                    // usb-access items last set false
+	status      apitypes.Status                    // the loop's parts of Status
+	published   apitypes.Status                    // the last Status sent to Publish and subscribers
 	reconcile   []apitypes.ReconcileItem
 	subs        map[chan apitypes.Status]struct{}
 	desiredCh   chan struct{}   // closed and replaced whenever the desired states may have changed
@@ -172,7 +168,7 @@ func New(o Options) *Controller {
 		watchers: map[string]*watcher{}, desiredCh: make(chan struct{}), capsReset: map[string]bool{},
 		cfgState: apitypes.ConfigMissing, cfgErrors: []config.FieldError{},
 		appliedBy: map[string]string{}, caps: map[string]scanCaps{}, itemsFailed: map[string]bool{}, reported: map[string]bool{},
-		reports: map[string]*reportState{}, idCache: map[device.USBKey]string{}, loss: map[string]*lossState{},
+		reports: map[string]*reportState{}, idCache: map[device.USBKey]string{}, busy: map[string]map[device.Activity]int{}, usbFailed: map[string]bool{},
 		specs: map[string]*device.Spec{}, placed: map[string]catalog.Placed{},
 		status: initialStatus(), published: initialStatus(), reconcile: []apitypes.ReconcileItem{}, subs: map[chan apitypes.Status]struct{}{},
 	}
@@ -212,14 +208,10 @@ func (e errScanner) Capabilities(context.Context) (scanning.Caps, error) {
 }
 
 // Run runs the loop until ctx is done. It steps at once, then after every
-// input (config, a changed agent report, a backend notification, an endpoint
-// watcher, Refresh) and at the earliest deadline the last step recorded or
-// the live agent gap (deadline). It runs the backend's Notify when the
-// backend is a device.Notifier, and the endpoint watchers (syncWatchers).
+// input (config, a changed agent report, an endpoint watcher, Refresh) and at
+// the earliest deadline the last step recorded or the live agent gap
+// (deadline). It runs the endpoint watchers (syncWatchers).
 func (c *Controller) Run(ctx context.Context) {
-	if n, ok := c.backend.(device.Notifier); ok {
-		go n.Notify(ctx, c.poke, c.backendDegraded)
-	}
 	defer c.syncWatchers(ctx, nil) // cancel every watcher
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
@@ -279,12 +271,6 @@ func (c *Controller) signalRearm() {
 	case c.rearm <- struct{}{}:
 	default:
 	}
-}
-
-// backendDegraded is the backend's Notify degraded callback: the
-// backend-events reconcile item, failed with msg while it is not "".
-func (c *Controller) backendDegraded(msg string) {
-	c.SetReconcileItem("backend-events", msg == "", msg)
 }
 
 // desiredChanged wakes every held AgentReport to recompute its desired
@@ -349,8 +335,8 @@ func (c *Controller) Config() config.Config {
 }
 
 // AgentReport handles an agent report (a device.ReportFunc): it stores the
-// report, learns the probe's device IDs, updates the replug keys of the
-// entries on the report's workload and returns that workload's desired state.
+// report, learns the probe's device IDs and returns the report's workload's
+// desired state.
 // A stale report (staleReport) is answered without being stored. Only a
 // changed report wakes the loop; an identical heartbeat only moves the agent
 // gap. With r.Wait and r.DesiredVersion equal to the current version, it
@@ -358,9 +344,6 @@ func (c *Controller) Config() config.Config {
 // passes or ctx ends. It never calls the backend.
 func (c *Controller) AgentReport(ctx context.Context, r device.AgentReport) (device.DesiredState, error) {
 	c.mu.Lock()
-	if r.Workload == "" && c.alias != "" {
-		r.Workload = c.alias // the legacy agent of the unpinned workload (legacyAlias)
-	}
 	now := c.now()
 	old := c.reports[r.Workload]
 	if old != nil && staleReport(old.r, r) {
@@ -384,16 +367,7 @@ func (c *Controller) AgentReport(ctx context.Context, r device.AgentReport) (dev
 		}
 	}
 	eulas := c.storeTexts(r.EULAs)
-	cfg := c.effective()
-	set := c.workloads
-	if len(set) == 0 {
-		set = []string{r.Workload}
-	}
-	v := c.view(set, c.reports)
-	if slices.Contains(set, r.Workload) && c.updateLoss(cfg, v, &r, now) {
-		changed = true
-	}
-	ds := c.desiredState(r.Workload, cfg, v)
+	ds := c.desiredFor(r.Workload)
 	ch := c.desiredCh
 	c.mu.Unlock()
 	if changed {
@@ -416,6 +390,7 @@ func (c *Controller) AgentReport(ctx context.Context, r device.AgentReport) (dev
 // it each time ch closes, and returns the latest one when it differs, after
 // AgentWait, or when ctx ends.
 func (c *Controller) hold(ctx context.Context, w, version string, ds device.DesiredState, ch <-chan struct{}) device.DesiredState {
+	// shortcut: a host that dies sends nothing; a closed connection is already noticed, a silent one only by this deadline
 	t := time.NewTimer(c.agentWait)
 	defer t.Stop()
 	for {
@@ -471,97 +446,12 @@ func sameKeys(a, b []device.USBDevice) bool {
 	return maps.Equal(keys(a), keys(b))
 }
 
-// updateLoss recomputes the replug key of every entry bound on r's workload
-// and clears the keys of entries no longer bound there. It reports whether a
-// key changed, since a new key needs a step to record its deadline. Callers
-// hold mu.
-func (c *Controller) updateLoss(cfg *config.Config, v view, r *device.AgentReport, now time.Time) bool {
-	seen := map[string]bool{}
-	mod := false
-	if cfg != nil {
-		k8s, docker := c.backendName == BackendK8s, c.backendName == BackendDocker
-		check := func(id string, p catalog.Placed, ok, printer bool) {
-			if !ok || p.Node != r.Workload {
-				return
-			}
-			seen[id] = true
-			_, idKnown := c.idCache[p.Device.Key()]
-			k := lossKey(k8s, docker, printer, p.Device.Key(), r, idKnown)
-			st := c.loss[id]
-			switch {
-			case k == "":
-				mod = mod || st != nil
-				delete(c.loss, id)
-			case st == nil:
-				c.loss[id] = &lossState{workload: r.Workload, key: k, since: now}
-				mod = true
-			case st.key != k:
-				st.workload, st.key, st.since = r.Workload, k, now
-				mod = true
-			}
-		}
-		for _, p := range cfg.Printers {
-			pl, ok := v.printers[p.ID]
-			check(p.ID, pl, ok, true)
-		}
-		for _, s := range cfg.Scanners {
-			pl, ok := v.scanners[s.ID]
-			check(s.ID, pl, ok, false)
-		}
-	}
-	for id, st := range c.loss {
-		if st.workload == r.Workload && !seen[id] {
-			delete(c.loss, id)
-			mod = true
-		}
-	}
-	return mod
-}
-
-// lossKey is A8's replug key for the device key bound to an entry, from the
-// report of its workload: "moved BBB/DDD" or "unallocated BBB/DDD" (k8s), or
-// "appeared BBB/DDD" (k8s; docker only for a printer without a known device
-// ID). "" means nothing to restart for. Old agents (Attached nil) give "".
-func lossKey(k8s, docker, printer bool, key device.USBKey, r *device.AgentReport, idKnown bool) string {
-	if r.Attached == nil {
-		return ""
-	}
-	var att []device.USBDevice
-	for _, d := range r.Attached {
-		if d.Key() == key {
-			att = append(att, d)
-		}
-	}
-	i := slices.IndexFunc(r.Inventory.Devices, func(d device.USBDevice) bool { return d.Key() == key })
-	switch {
-	case k8s && i >= 0:
-		inv := r.Inventory.Devices[i]
-		if r.ProbeNodes != nil && !slices.Contains(r.ProbeNodes, inv.Node()) {
-			return "unallocated " + inv.Node()
-		}
-		if !slices.ContainsFunc(att, func(d device.USBDevice) bool { return d.Node() == inv.Node() }) && len(att) == 1 {
-			return "moved " + att[0].Node()
-		}
-	case k8s && len(att) > 0:
-		return "appeared " + att[0].Node()
-	case docker && printer && i < 0 && !idKnown && len(att) > 0:
-		return "appeared " + att[0].Node()
-	}
-	return ""
-}
-
-// lossKind is the first word of a loss key.
-func lossKind(key string) string {
-	k, _, _ := strings.Cut(key, " ")
-	return k
-}
-
 // desiredState is the response to workload w's report. Callers hold mu.
 func (c *Controller) desiredState(w string, cfg *config.Config, v view) device.DesiredState {
 	spec := c.specs[w]
 	ds := device.DesiredState{
 		Hash: device.SpecHash(spec), Queues: []device.QueueSpec{}, Browse: slices.Clone(device.BrowseTypes),
-		StageEULAs: []device.EULARef{},
+		StageEULAs: []device.EULARef{}, Spec: spec, Activity: c.activity(w), Recheck: c.recheck,
 	}
 	acc := []config.EULARef{}
 	if cfg != nil {
@@ -606,10 +496,9 @@ func (c *Controller) desiredState(w string, cfg *config.Config, v view) device.D
 	return ds
 }
 
-// blobWorkload is the workload whose agent stages EULAs: the k8s backend's
-// blob slot rule (blobSlot) over the desired specs, in node order: the first
-// with blobs, else the first whose printers' family has a EULA, else the
-// first. Without specs it is the first workload of the last step, else self.
+// blobWorkload is the workload whose agent stages EULAs, over the desired
+// specs in node order: the first with blobs, else the first whose printers'
+// family has a EULA, else the first. Without specs it is the first workload of the last step, else self.
 // Callers hold mu.
 func (c *Controller) blobWorkload(self string) string {
 	names := slices.Sorted(maps.Keys(c.specs))
@@ -740,39 +629,32 @@ func (c *Controller) Setup() apitypes.Setup {
 	}
 	cfg := c.effective()
 	v := c.view(set, c.reports)
+	usb := c.usbAvailable
+	if c.backendName == BackendDevices { // USB is there while a device container reports
+		now := c.now()
+		usb = slices.ContainsFunc(slices.Collect(maps.Values(c.reports)), func(rs *reportState) bool { return !silent(now, rs.at) })
+	}
 	return setup(c.cat, setupInput{
-		backend: c.backendName, usbAvailable: c.usbAvailable, missing: c.cfgState == apitypes.ConfigMissing,
-		cfg: cfg, devices: detect(c.cat, cfg, v, c.usbAvailable), decisions: c.printerDecisions(cfg, v), texts: c.eulaTexts,
+		backend: c.backendName, usbAvailable: usb, missing: c.cfgState == apitypes.ConfigMissing,
+		cfg: cfg, devices: detect(c.cat, cfg, v, usb), decisions: c.printerDecisions(cfg, v), texts: c.eulaTexts,
 	})
 }
 
-// Detect re-runs device detection (POST /setup/detect): it restarts every
-// workload, so each probe looks at the USB bus again. At most once per detectLimit;
-// a no-op on backends that cannot restart (sim).
-func (c *Controller) Detect(ctx context.Context) error {
-	r, ok := c.backend.(device.PodRestarter)
-	if !ok {
-		return nil
-	}
+// Detect re-runs device detection (POST /setup/detect): it bumps
+// DesiredState.Recheck, so every device container re-reads its USB devices
+// and retries failed downloads at once, and wakes the held reports. It
+// restarts nothing. At most once per detectLimit; a rate limit wakes nothing.
+func (c *Controller) Detect(context.Context) error {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := c.now()
-	if !c.detectAt.IsZero() && now.Sub(c.detectAt) < detectLimit { // a rate limit: it wakes nothing
-		c.mu.Unlock()
+	if !c.detectAt.IsZero() && now.Sub(c.detectAt) < detectLimit {
 		return nil
 	}
 	c.detectAt = now
-	set := slices.Clone(c.workloads)
-	c.mu.Unlock()
-	if len(set) == 0 {
-		set = []string{""}
-	}
-	var errs []error
-	for _, w := range set {
-		if err := r.RestartPod(ctx, w); err != nil {
-			errs = append(errs, fmt.Errorf("restart workload %q: %w", w, err))
-		}
-	}
-	return errors.Join(errs...)
+	c.recheck++
+	c.desiredChanged()
+	return nil
 }
 
 // view is the device side of one moment: the workload set, each workload's
@@ -896,55 +778,13 @@ func workloadSet(listed bool, nodes []string, reports map[string]*reportState, a
 	return slices.Sorted(maps.Keys(set))
 }
 
-// legacyAlias is the node the workload "" stands for after the upgrade from
-// the single-workload release: in multi-node mode the backend still observes
-// the old unpinned slot 0 as "" and its agent reports as "", until the first
-// Apply pins it. With exactly one node in the set, "" is that node, so its
-// devices stay bound across the switch and the first Apply is the full spec.
-// shortcut: with several nodes "" is not mapped and its node gets a probe spec first; map by the pod's node name if multi-node upgrades matter.
-func legacyAlias(set []string, obs []device.Observation) string {
-	if len(set) != 1 || set[0] == "" {
-		return ""
-	}
-	legacy := false
-	for _, o := range obs {
-		switch o.Workload {
-		case "":
-			legacy = o.Phase != device.PhaseAbsent
-		case set[0]:
-			return ""
-		}
-	}
-	if legacy {
-		return set[0]
-	}
-	return ""
-}
-
-// aliasObs names the observation of workload "" alias (legacyAlias).
-func aliasObs(obs []device.Observation, alias string) []device.Observation {
-	if alias == "" {
-		return obs
-	}
-	out := slices.Clone(obs)
-	for i := range out {
-		if out[i].Workload == "" {
-			out[i].Workload = alias
-		}
-	}
-	return out
-}
-
 // desired is the outcome of the spec rules.
 type desired struct {
 	specs     map[string]*device.Spec   // by workload
 	placed    map[string]catalog.Placed // entry id -> device (bound now or sticky), DeviceID filled
-	present   []device.USBDevice        // the bound devices of served entries, for SetUSBDevices
 	noID      map[string]bool           // bound printers left out until a probe reads their device ID
-	leftOut   map[string]bool           // workloads with devices past maxWorkloads, not applied
 	apply     bool                      // false: wait, or leave whatever runs
 	wait      bool                      // the control-plane restart wait (A7)
-	nodesErr  string                    // the nodes reconcile item's message, "" fine
 	printers  map[string]device.PrinterDecision
 	scanners  map[string]device.ScannerDecision
 	workloadW map[string]string // entry id -> workload of its spec
@@ -955,7 +795,7 @@ type desired struct {
 // as they are while the control-plane restart wait holds.
 func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observation, obsErr error) desired {
 	d := desired{
-		specs: in.specs, placed: map[string]catalog.Placed{}, noID: map[string]bool{}, leftOut: map[string]bool{},
+		specs: in.specs, placed: map[string]catalog.Placed{}, noID: map[string]bool{},
 		printers: map[string]device.PrinterDecision{}, scanners: map[string]device.ScannerDecision{},
 		workloadW: map[string]string{},
 	}
@@ -970,7 +810,7 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 	case cfg == nil:
 		d.specs, d.apply = map[string]*device.Spec{}, true
 		if c.usbAvailable {
-			for _, w := range v.workloads[:min(len(v.workloads), maxWorkloads)] { // the backend's slots
+			for _, w := range v.workloads {
 				d.specs[w] = finish(&device.Spec{Mode: device.ModeProbe, Node: w})
 			}
 		}
@@ -1051,9 +891,6 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 		s := spec(pl.Node)
 		s.Printers = append(s.Printers, device.PrinterSpec{ID: p.ID, Family: dec.Family, USB: pl.Device.Key()})
 		d.workloadW[p.ID] = pl.Node
-		if current {
-			d.present = append(d.present, pl.Device)
-		}
 	}
 	scanners := slices.Clone(cfg.Scanners)
 	slices.SortFunc(scanners, func(a, b config.Scanner) int { return strings.Compare(a.ID, b.ID) })
@@ -1071,8 +908,7 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 		case c.usbUnavailable != "":
 			continue
 		}
-		pl, current := v.scanners[sc.ID]
-		ok := current
+		pl, ok := v.scanners[sc.ID]
 		if !ok {
 			if pl, ok = sticky(sc.ID, sc.USB); !ok {
 				continue
@@ -1084,11 +920,7 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 		s := spec(pl.Node)
 		s.Scanners = append(s.Scanners, device.ScannerSpec{ID: sc.ID, Family: dec.Family, SaneBackends: slices.Clone(dec.SaneBackends), USB: pl.Device.Key()})
 		d.workloadW[sc.ID] = pl.Node
-		if current {
-			d.present = append(d.present, pl.Device)
-		}
 	}
-	d.present = slices.CompactFunc(sortedByNode(d.present), func(a, b device.USBDevice) bool { return a.Node() == b.Node() })
 
 	// The control-plane restart wait: a workload the backend sees pending or
 	// running whose agent has not reported since this control plane started
@@ -1112,7 +944,6 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 	}
 
 	specs := map[string]*device.Spec{}
-	var withDevices []string
 	for _, w := range v.workloads {
 		s := served[w]
 		switch {
@@ -1128,54 +959,10 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 			}
 			s.Blobs = blobRefs(decs, cfg.Licenses.AcceptedEULAs, c.cat)
 			specs[w] = s
-			if w != "" {
-				withDevices = append(withDevices, w)
-			}
 		case c.usbAvailable:
 			specs[w] = &device.Spec{Mode: device.ModeProbe, Node: w}
 		}
 	}
-	// The backend has maxWorkloads slots: device nodes past the cap are left
-	// out (those already served first, then name order), then probe-only
-	// nodes give way until the rest fits.
-	var problems []string
-	if len(withDevices) > maxWorkloads {
-		served := func(w string) bool { s := in.specs[w]; return s != nil && s.Mode != device.ModeProbe }
-		slices.SortStableFunc(withDevices, func(a, b string) int {
-			switch {
-			case served(a) == served(b):
-				return 0
-			case served(a):
-				return -1
-			}
-			return 1
-		})
-		out := slices.Sorted(slices.Values(withDevices[maxWorkloads:]))
-		for _, w := range out {
-			delete(specs, w)
-			d.leftOut[w] = true
-		}
-		problems = append(problems, fmt.Sprintf("devices on more than %d nodes: %s are left out", maxWorkloads, strings.Join(out, ", ")))
-	}
-	for i := len(v.workloads) - 1; i >= 0 && len(specs) > maxWorkloads; i-- {
-		if s := specs[v.workloads[i]]; s != nil && s.Mode == device.ModeProbe {
-			delete(specs, v.workloads[i])
-		}
-	}
-	// Only the blob workload may mount the ReadWriteOnce blob volume.
-	var needBlobs []string
-	for _, w := range v.workloads {
-		if s := specs[w]; s != nil && len(s.Blobs) > 0 {
-			needBlobs = append(needBlobs, w)
-		}
-	}
-	if len(needBlobs) > 1 {
-		for _, w := range needBlobs[1:] {
-			specs[w].Blobs = nil
-		}
-		problems = append(problems, fmt.Sprintf("nodes %s need vendor blobs; only %s gets them", strings.Join(needBlobs, ", "), needBlobs[0]))
-	}
-	d.nodesErr = strings.Join(problems, "; ")
 	for w, s := range specs {
 		s.AcceptedEULAs = acceptedEULAs(s.Blobs, cfg.Licenses.AcceptedEULAs, c.cat)
 		specs[w] = finish(s)
@@ -1183,9 +970,6 @@ func (c *Controller) decide(in snapshot, v view, obs map[string]device.Observati
 	d.specs, d.apply = specs, true
 	return d
 }
-
-// maxWorkloads is the k8s backend's slot count (k8s.MaxSlots).
-const maxWorkloads = 4
 
 // finish sorts the spec's lists by ID and sets its hash.
 func finish(s *device.Spec) *device.Spec {
@@ -1201,11 +985,6 @@ func selects(u *config.USB, d device.USBDevice) bool {
 		(u.Serial == "" || d.Serial == u.Serial)
 }
 
-func sortedByNode(devs []device.USBDevice) []device.USBDevice {
-	slices.SortFunc(devs, func(a, b device.USBDevice) int { return strings.Compare(a.Node(), b.Node()) })
-	return devs
-}
-
 // combinedHash is the hash over every workload's spec hash, sorted by workload.
 func combinedHash(specs map[string]*device.Spec) string {
 	var lines []string
@@ -1217,13 +996,8 @@ func combinedHash(specs map[string]*device.Spec) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// applyErr is the last Apply's error for workload w, "" when it applied.
-func (c *Controller) applyErr(w string) string {
-	if c.failMsg != "" {
-		return c.failMsg
-	}
-	return c.failW[w]
-}
+// applyErr is the last Apply's error, "" when it applied; it fails every workload.
+func (c *Controller) applyErr(string) string { return c.failMsg }
 
 // due is the Apply rule: the hash differs from the last successful Apply, or
 // the last Apply of it failed and its retry delay (retryDelay of failCount)
@@ -1245,7 +1019,6 @@ type snapshot struct {
 	cfg       *config.Config
 	specs     map[string]*device.Spec
 	placed    map[string]catalog.Placed
-	loss      map[string]lossState
 	idCache   map[device.USBKey]string
 	reported  map[string]bool
 }
@@ -1256,19 +1029,8 @@ func (c *Controller) step(ctx context.Context) {
 	var nodes []string
 	var nodesErr error
 	if hasLister {
-		// Before Observe, so the backend's mode and slot map are settled and
-		// Observe names the workloads the agents report.
 		nodes, nodesErr = lister.USBNodes(ctx)
 	}
-	// A transient node-list error (not single-node mode) keeps the last
-	// workload set and applies nothing, so one API-server blip never drops a
-	// multi-node install to one unpinned workload.
-	blip := nodesErr != nil && !errors.Is(nodesErr, device.ErrSingleNode)
-	if blip && !c.nodesBlip {
-		slog.Warn("listing nodes failed; keeping the device workloads as they are", "err", nodesErr)
-	}
-	wasBlip := c.nodesBlip
-	c.nodesBlip = blip
 	obsList, obsErr := c.backend.Observe(ctx)
 
 	c.mu.Lock()
@@ -1279,56 +1041,27 @@ func (c *Controller) step(ctx context.Context) {
 		applied[w] = c.specs[w]
 	}
 	set := workloadSet(hasLister && nodesErr == nil, nodes, c.reports, applied, now, wake)
-	if blip && len(c.workloads) > 0 {
-		set = slices.Clone(c.workloads)
-	}
-	c.alias = legacyAlias(set, obsList)
-	obsList = aliasObs(obsList, c.alias)
-	if a := c.alias; a != "" {
-		if rs := c.reports[""]; rs != nil && (c.reports[a] == nil || rs.at.After(c.reports[a].at)) {
-			rs.r.Workload = a
-			c.reports[a] = rs
-		}
-		if c.reported[""] {
-			c.reported[a] = true
-		}
-	}
 	for w := range c.reports {
-		if !blip && !slices.Contains(set, w) { // a blip's set may be a stand-in [""]
+		if !slices.Contains(set, w) {
 			delete(c.reports, w)
-		}
-	}
-	for id, st := range c.loss {
-		if !blip && !slices.Contains(set, st.workload) {
-			delete(c.loss, id)
 		}
 	}
 	c.workloads = set
 	in := snapshot{
 		now: now, wake: wake, capsReset: c.capsReset, cfgRead: c.cfgRead, cfgState: c.cfgState, cfg: c.effective(),
-		specs: maps.Clone(c.specs), placed: maps.Clone(c.placed), idCache: maps.Clone(c.idCache), loss: map[string]lossState{},
+		specs: maps.Clone(c.specs), placed: maps.Clone(c.placed), idCache: maps.Clone(c.idCache),
 		reported: maps.Clone(c.reported),
 	}
 	c.capsReset = map[string]bool{}
-	for id, st := range c.loss {
-		in.loss[id] = *st
-	}
 	v := c.view(set, c.reports)
 	obs := observations(obsList)
 	d := c.decide(in, v, obs, obsErr)
-	if blip {
-		d.specs, d.apply = in.specs, false
-	}
 	c.specs, c.placed = d.specs, d.placed
 	c.desiredChanged()
+	c.usbAccess(set)
 	c.mu.Unlock()
 
 	hash := combinedHash(d.specs)
-	if t, ok := c.backend.(device.USBDeviceSetter); ok && d.apply {
-		// Before Apply, so the backend adopts what runs. Until the backend's
-		// want is these specs, the devices wait for the Apply that brings them.
-		t.SetUSBDevices(d.present, !c.applied || hash != c.appliedHash)
-	}
 	if d.apply && c.due(hash, now, wake) {
 		list := make([]*device.Spec, 0, len(d.specs))
 		for _, w := range slices.Sorted(maps.Keys(d.specs)) {
@@ -1337,39 +1070,25 @@ func (c *Controller) step(ctx context.Context) {
 		actx, cancel := context.WithTimeout(ctx, applyTimeout)
 		err := c.backend.Apply(actx, list)
 		cancel()
-		// A WorkloadErrors failed only the workloads it names; the rest applied.
-		var we device.WorkloadErrors
-		partial := errors.As(err, &we)
 		again := c.failed && c.failHash == hash
-		c.failed, c.failMsg, c.failW = err != nil, "", map[string]string{}
+		c.failed, c.failMsg = err != nil, ""
 		if err != nil {
 			if again {
 				c.failCount++
 			} else {
 				c.failCount = 1
 			}
-			c.applied, c.failHash, c.failAt = false, hash, now
+			c.applied, c.failHash, c.failAt, c.failMsg = false, hash, now, err.Error()
 			wake.at(now.Add(retryDelay(c.failCount)), now)
-			if partial {
-				for w, e := range we {
-					c.failW[w] = e.Error()
-				}
-			} else {
-				c.failMsg = err.Error()
-			}
 			if err.Error() != c.failLogged {
 				slog.Warn("device workload apply failed", "err", err)
 				c.failLogged = err.Error()
 			}
 		} else {
 			c.applied, c.appliedHash, c.failLogged, c.failCount = true, hash, "", 0
-		}
-		if err == nil || partial {
 			c.appliedBy = map[string]string{}
 			for w, s := range d.specs {
-				if _, bad := we[w]; !bad {
-					c.appliedBy[w] = s.Hash
-				}
+				c.appliedBy[w] = s.Hash
 			}
 		}
 		items := slices.Sorted(maps.Keys(d.specs))
@@ -1379,15 +1098,8 @@ func (c *Controller) step(ctx context.Context) {
 		c.mu.Lock()
 		failedItems := map[string]bool{}
 		for _, w := range items {
-			msg := c.applyErr(w)
-			c.setItem(workloadItem(w), msg == "", msg)
-			if msg != "" {
-				failedItems[workloadItem(w)] = true
-			}
-		}
-		for w, msg := range c.failW { // a slot freed for a node that left the specs
-			if !failedItems[workloadItem(w)] {
-				c.setItem(workloadItem(w), false, msg)
+			c.setItem(workloadItem(w), c.failMsg == "", c.failMsg)
+			if c.failMsg != "" {
 				failedItems[workloadItem(w)] = true
 			}
 		}
@@ -1399,47 +1111,21 @@ func (c *Controller) step(ctx context.Context) {
 		c.itemsFailed = failedItems
 		c.mu.Unlock()
 		obsList, obsErr = c.backend.Observe(ctx)
-		obs = observations(aliasObs(obsList, c.alias))
-	}
-	switch {
-	case blip: // nothing applies while it lasts, so say why
-		c.nodesFailed = true
-		c.mu.Lock()
-		c.setItem("nodes", false, "listing nodes failed: "+nodesErr.Error()+"; device workloads are kept as they are")
-		c.mu.Unlock()
-	case d.apply && (d.nodesErr != "" || c.nodesFailed):
-		c.nodesFailed = d.nodesErr != ""
-		c.mu.Lock()
-		c.setItem("nodes", d.nodesErr == "", d.nodesErr)
-		c.mu.Unlock()
-	case wasBlip:
-		c.nodesFailed = false
-		c.mu.Lock()
-		c.setItem("nodes", true, "")
-		c.mu.Unlock()
+		obs = observations(obsList)
 	}
 	applyErr := func(string) string { return "" }
 	if c.failed && d.apply {
 		applyErr = c.applyErr
 	}
-	// A transient node-list error or an Observe error has no event of its
-	// own when it clears: retry with the same backoff as Apply. In k8s
-	// single-node mode this step's USBNodes also re-arms the backend's
-	// node-list re-check.
-	if blip || obsErr != nil {
-		c.blipCount++
-		wake.at(now.Add(retryDelay(c.blipCount)), now)
+	// A node-list or Observe error has no event of its own when it clears:
+	// retry with the same backoff as Apply.
+	if nodesErr != nil || obsErr != nil {
+		c.obsFails++
+		wake.at(now.Add(retryDelay(c.obsFails)), now)
 	} else {
-		c.blipCount = 0
+		c.obsFails = 0
 	}
 
-	c.restart(ctx, in, d)
-
-	c.mu.Lock()
-	for id, st := range c.loss {
-		in.loss[id] = *st
-	}
-	c.mu.Unlock()
 	st, want := c.observe(ctx, in, v, d, obs, obsErr, applyErr)
 	c.watchWant, c.next, c.stepAt = want, wake.t, now
 
@@ -1477,48 +1163,6 @@ func observations(list []device.Observation) map[string]device.Observation {
 	return out
 }
 
-// restart calls RestartPod once per workload with a due replug key (A8) and
-// marks every due key on it as restarted: at most one restart per change.
-func (c *Controller) restart(ctx context.Context, in snapshot, d desired) {
-	r, ok := c.backend.(device.PodRestarter)
-	if !ok {
-		return
-	}
-	c.mu.Lock()
-	due := map[string][]string{} // workload -> entry ids
-	for id, st := range c.loss {
-		if st.key != "" && st.key != st.restartedKey && d.specs[st.workload] != nil && !in.wake.within(in.now, st.since, replugDelay) {
-			due[st.workload] = append(due[st.workload], id)
-		}
-	}
-	keys := map[string]lossState{}
-	for _, ids := range due {
-		for _, id := range ids {
-			keys[id] = *c.loss[id]
-		}
-	}
-	c.mu.Unlock()
-	for _, w := range slices.Sorted(maps.Keys(due)) {
-		ids := due[w]
-		slices.Sort(ids)
-		var reasons []string
-		for _, id := range ids {
-			reasons = append(reasons, id+": "+keys[id].key)
-		}
-		slog.Info("device pod restart", "workload", w, "reason", strings.Join(reasons, ", "))
-		if err := r.RestartPod(ctx, w); err != nil {
-			slog.Warn("device pod restart failed", "workload", w, "err", err)
-		}
-		c.mu.Lock()
-		for _, id := range ids {
-			if st := c.loss[id]; st != nil && st.key == keys[id].key && st.since.Equal(keys[id].since) {
-				st.restartedKey = st.key
-			}
-		}
-		c.mu.Unlock()
-	}
-}
-
 func orDefault(s, def string) string {
 	if s == "" {
 		return def
@@ -1531,4 +1175,124 @@ func nonNil[T any](s []T) []T {
 		return []T{}
 	}
 	return s
+}
+
+// workloadOf is the workload whose desired spec serves printer or scanner
+// id, false for none. Callers hold mu.
+func (c *Controller) workloadOf(id string) (string, bool) {
+	for _, w := range slices.Sorted(maps.Keys(c.specs)) {
+		if inSpec(c.specs[w], id) {
+			return w, true
+		}
+	}
+	return "", false
+}
+
+// activity is workload w's DesiredState.Activity: the panel's work in
+// flight on its devices (Busy), sorted by kind, id, service, job. Callers
+// hold mu.
+func (c *Controller) activity(w string) []device.Activity {
+	out := slices.Collect(maps.Keys(c.busy[w]))
+	slices.SortFunc(out, func(a, b device.Activity) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID), cmp.Compare(a.Service, b.Service), cmp.Compare(a.Job, b.Job))
+	})
+	return nonNil(out)
+}
+
+// Busy marks printer or scanner id busy with panel work of kind
+// (device.ActivityUpload, device.ActivityScan) until done runs, so a pending
+// restart of its device container waits for it. A change of a workload's
+// activity set wakes its held reports. done is idempotent; an id no spec
+// serves is a no-op.
+func (c *Controller) Busy(kind, id string) (done func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w, ok := c.workloadOf(id)
+	if !ok {
+		return func() {}
+	}
+	a := device.Activity{Kind: kind, ID: id}
+	if c.busy[w] == nil {
+		c.busy[w] = map[device.Activity]int{}
+	}
+	c.busy[w][a]++
+	if c.busy[w][a] == 1 {
+		c.desiredChanged()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.busy[w][a]--; c.busy[w][a] > 0 {
+				return
+			}
+			delete(c.busy[w], a)
+			if len(c.busy[w]) == 0 {
+				delete(c.busy, w)
+			}
+			c.desiredChanged()
+		})
+	}
+}
+
+// Refuse is the device-restarting 503 detail while the latest live report of
+// id's workload has a pending restart that refuses new work of kind on id:
+// uploads on a printer in its Refused, scans on a scanner in its Scanners.
+// Else "". A silent report refuses nothing, as Status then shows no restarts.
+func (c *Controller) Refuse(kind, id string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w, ok := c.workloadOf(id)
+	if !ok {
+		return ""
+	}
+	rs := c.reports[w]
+	if rs == nil || silent(c.now(), rs.at) {
+		return ""
+	}
+	for _, d := range rs.r.Drains {
+		if kind == device.ActivityUpload && slices.Contains(d.Refused, id) || kind == device.ActivityScan && slices.Contains(d.Scanners, id) {
+			return entryName(c.effective(), id) + " restarts once the work in progress ends; try again after the restart"
+		}
+	}
+	return ""
+}
+
+// entryName is the config name of printer or scanner id, else the id.
+func entryName(cfg *config.Config, id string) string {
+	if cfg != nil {
+		if i := slices.IndexFunc(cfg.Printers, func(p config.Printer) bool { return p.ID == id }); i >= 0 && cfg.Printers[i].Name != "" {
+			return cfg.Printers[i].Name
+		}
+		if i := slices.IndexFunc(cfg.Scanners, func(s config.Scanner) bool { return s.ID == id }); i >= 0 && cfg.Scanners[i].Name != "" {
+			return cfg.Scanners[i].Name
+		}
+	}
+	return id
+}
+
+// usbAccess sets reconcile item usb-access/<workload> false for every
+// workload of set whose latest report lists USB devices it cannot open, and
+// clears the items it set before that no longer apply. Callers hold mu.
+func (c *Controller) usbAccess(set []string) {
+	failed := map[string]bool{}
+	for _, w := range set {
+		rs := c.reports[w]
+		if rs == nil || len(rs.r.USBDenied) == 0 {
+			continue
+		}
+		item := "usb-access/" + cmp.Or(w, "default")
+		c.setItem(item, false, fmt.Sprintf("%d USB device(s) at %s cannot be opened in device container %s. "+
+			"Docker/Podman: mount /dev/bus/usb and add device_cgroup_rules c 189:* rw. "+
+			"Kubernetes: pass /dev/bus/usb as a directory through the device plugin (see docs/kubernetes.md)",
+			len(rs.r.USBDenied), strings.Join(rs.r.USBDenied, ", "), cmp.Or(w, "default")))
+		failed[item] = true
+	}
+	for item := range c.usbFailed {
+		if !failed[item] {
+			c.setItem(item, true, "")
+		}
+	}
+	c.usbFailed = failed
 }

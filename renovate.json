@@ -45,15 +45,11 @@
       "automerge": false
     },
     {
-      "matchPackageNames": ["/^k8s\\.io\\//"],
-      "groupName": "k8s.io"
-    },
-    {
       "description": "The HPLIP plug-in must match the hplip version in the driver image",
       "matchPackageNames": ["hplip"],
       "automerge": false,
       "prBodyNotes": [
-        "Bumping hplip in images/driver/Dockerfile also requires bumping the hplip-plugin EULA version, the blob version and the blob URL in internal/catalog/catalog.yaml, and replacing the blob's verify sha256 there with the new plug-in's (check the download against its .asc signature first)."
+        "Bumping hplip in images/device/Dockerfile (stage hplip-full) also requires bumping the hplip-plugin EULA version, the blob version and the blob URL in internal/catalog/catalog.yaml, and replacing the blob's verify sha256 there with the new plug-in's (check the download against its .asc signature first). A bump reruns hplip-full's apt run on the cached base layer; if the build fails in driverfarm delta with changed files of base, that layer predates an Ubuntu update of a package hplip depends on exactly (libhpmud0, libsane-hpaio, libglib2.0-0t64): delete the GitHub Actions caches of the failing scopes and re-run."
       ]
     }
   ]

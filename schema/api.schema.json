@@ -1443,8 +1443,7 @@
         "backend": {
           "type": "string",
           "enum": [
-            "k8s",
-            "docker",
+            "devices",
             "sim"
           ]
         },
@@ -1760,6 +1759,96 @@
         "connect"
       ]
     },
+    "StatusRestart": {
+      "properties": {
+        "scope": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "deadline": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "held": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "refused": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scanners": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "waiting": {
+          "items": {
+            "$ref": "#/$defs/StatusRestartWait"
+          },
+          "type": "array"
+        },
+        "unfollowed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "scope",
+        "reason",
+        "since",
+        "deadline",
+        "held",
+        "refused",
+        "scanners",
+        "waiting",
+        "unfollowed"
+      ]
+    },
+    "StatusRestartWait": {
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "job",
+            "upload",
+            "scan"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "job": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "job"
+      ]
+    },
     "StatusScanner": {
       "properties": {
         "id": {
@@ -1892,6 +1981,12 @@
             "$ref": "#/$defs/BlobStatus"
           },
           "type": "array"
+        },
+        "restarts": {
+          "items": {
+            "$ref": "#/$defs/StatusRestart"
+          },
+          "type": "array"
         }
       },
       "additionalProperties": false,
@@ -1902,7 +1997,8 @@
         "mode",
         "message",
         "advertised",
-        "blobs"
+        "blobs",
+        "restarts"
       ]
     },
     "USB": {

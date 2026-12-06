@@ -1,5 +1,5 @@
-// Command pagewire is the pagewire control plane (serve), the device-pod
-// agent (agent probe|fetch|run), the config checker (validate), the Docker
+// Command pagewire is the pagewire control plane (serve), the device
+// container's agent (agent prepare|run), the config checker (validate), the Docker
 // health check (healthcheck) and version.
 package main
 
@@ -23,7 +23,7 @@ const usage = `usage: pagewire <command> [flags]
 
 commands:
   serve                  run the control plane
-  agent probe|fetch|run  device-pod agent
+  agent prepare|run      device container agent
   validate <file>...     check config files
   healthcheck            GET /healthz on the local listener
   version                print the version
@@ -110,9 +110,3 @@ func env(name, def string) string {
 	}
 	return def
 }
-
-// strList is a repeatable string flag.
-type strList []string
-
-func (s *strList) String() string     { return strings.Join(*s, ",") }
-func (s *strList) Set(v string) error { *s = append(*s, v); return nil }

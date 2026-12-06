@@ -253,6 +253,7 @@ function status(
         message: "",
         advertised: [],
         blobs: over.blobs ?? [],
+        restarts: [],
       },
     ],
     devices: over.devices ?? [],

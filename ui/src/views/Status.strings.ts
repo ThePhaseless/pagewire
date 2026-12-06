@@ -47,6 +47,21 @@ export const statusStrings = {
     } as Record<string, string>,
     port: (port: number) => `port ${port}`,
   },
+  /** A device container restart that waits for the work in progress (StatusWorkload.restarts). */
+  restart: {
+    pending: (reason: string, waiting: string | null) =>
+      waiting
+        ? `Restart pending: ${reason}. Waiting for ${waiting}.`
+        : `Restart pending: ${reason}.`,
+    waiting: {
+      job: (job: number, name: string) => `job ${job} on ${name}`,
+      upload: (_job: number, name: string) => `a document being sent to ${name}`,
+      scan: (_job: number, name: string) => `the scan on ${name}`,
+    },
+    held: (names: string) => `New jobs on ${names} wait until the restart.`,
+    deadline: (when: string) => `It restarts at ${when} at the latest.`,
+    unfollowed: (what: string) => `Cannot be checked: ${what}`,
+  },
   printer: {
     state: {
       idle: "Ready",
@@ -142,9 +157,10 @@ export const statusStrings = {
       config: "Settings file",
       "config-migration": "Settings file update",
       "data-dir": "Data directory",
-      nodes: "Nodes with devices",
-      "backend-events": "Change notifications",
+      "agent-token": "Agent token",
     } as Record<string, string>,
+    /** `usb-access/<device>` items: a device container that cannot open its USB devices. */
+    usbAccess: (device: string) => `USB access (${device})`,
     /** `workload/<node>` items; `default` is the one workload of a single-node install. */
     workload: (node: string) => (node === "default" ? "Devices" : `Devices on ${node}`),
   },

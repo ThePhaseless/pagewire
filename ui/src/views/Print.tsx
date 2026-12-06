@@ -2,7 +2,7 @@
 // options, upload with progress, and follow and cancel jobs.
 import { useEffect, useRef, useState } from "react";
 import { Text } from "react-aria-components";
-import { api, problemMessage, uploadPrint } from "../api/client";
+import { api, ProblemError, problemMessage, uploadPrint } from "../api/client";
 import { useConnected, useEnabledPrinters, useNothingFound, useStatus } from "../api/events";
 import { DevicePicker } from "../components/DevicePicker";
 import { OptionField } from "../components/OptionField";
@@ -272,6 +272,9 @@ export function Print({ upload = uploadPrint }: { upload?: typeof uploadPrint } 
   // Unknown until the printer is connected, so nothing is offered then.
   const caps = available ? printer?.capabilities : undefined;
   // What the printer takes as is, plus what pagewire converts for it.
+  const restarts = status?.workloads.flatMap((w) => w.restarts) ?? [];
+  const held = id !== undefined && restarts.some((r) => r.held.includes(id));
+  const restartRefused = id !== undefined && restarts.some((r) => r.refused.includes(id));
   const formats = [
     ...(printer?.formats ?? []),
     ...(printer?.convertedFormats ?? []).map((c) => c.from),
@@ -325,7 +328,8 @@ export function Print({ upload = uploadPrint }: { upload?: typeof uploadPrint } 
   );
   const checking = items.some((i) => i.format === undefined);
   // Not `sending`: the button shows pending instead, so keyboard focus stays on it.
-  const canPrint = available && connected && copiesValid && !checking && printable.length > 0;
+  const canPrint =
+    available && connected && !restartRefused && copiesValid && !checking && printable.length > 0;
 
   async function printAll() {
     if (!id) return;
@@ -345,10 +349,14 @@ export function Print({ upload = uploadPrint }: { upload?: typeof uploadPrint } 
           tone: "ok",
         });
       } catch (err) {
-        update(item.key, { progress: null, error: problemMessage(err) });
+        const message =
+          err instanceof ProblemError && err.type === "device-restarting"
+            ? t.restart.refused
+            : problemMessage(err);
+        update(item.key, { progress: null, error: message });
         toast({
           title: t.failed(item.file.name),
-          description: problemMessage(err),
+          description: message,
           tone: "problem",
         });
       }
@@ -501,6 +509,9 @@ export function Print({ upload = uploadPrint }: { upload?: typeof uploadPrint } 
 
           <div className="print-submit">
             <p className="print-subtle">{t.summary(sentCopies, summary)}</p>
+            {(restartRefused || held) && (
+              <p className="print-subtle">{restartRefused ? t.restart.refused : t.restart.held}</p>
+            )}
             <Button
               variant="primary"
               isDisabled={!canPrint && !sending}

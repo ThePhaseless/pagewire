@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+IFS= read -r PORT < env/PORT
+IFS= read -r NAME < env/NAME
+IFS= read -r LOCATION < env/LOCATION
+exec /usr/sbin/ippeveprinter -p "$PORT" -f application/pdf,application/postscript,image/jpeg,image/pwg-raster,image/urf -l "$LOCATION" "$NAME"

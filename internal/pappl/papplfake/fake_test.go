@@ -356,3 +356,138 @@ func TestSystemWatchSeesExternalDelete(t *testing.T) {
 		t.Errorf("Subscriptions() = %d, want 0 after cancel", n)
 	}
 }
+
+// createJob creates a job on q, with job-hold-until when holdUntil is not "".
+func (f *fake) createJob(t *testing.T, holdUntil string) int {
+	t.Helper()
+	m := goipp.NewRequest(goipp.DefaultVersion, goipp.OpCreateJob, 1)
+	m.Operation.Add(goipp.MakeAttribute("attributes-charset", goipp.TagCharset, goipp.String("utf-8")))
+	m.Operation.Add(goipp.MakeAttribute("attributes-natural-language", goipp.TagLanguage, goipp.String("en")))
+	m.Operation.Add(goipp.MakeAttribute("printer-uri", goipp.TagURI, goipp.String(f.printerURI)))
+	if holdUntil != "" {
+		m.Job.Add(goipp.MakeAttribute("job-hold-until", goipp.TagKeyword, goipp.String(holdUntil)))
+	}
+	enc, err := m.EncodeBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post("http"+f.printerURI[len("ipp"):], goipp.ContentType, bytes.NewReader(enc)) //nolint:noctx // local test server
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	rsp := &goipp.Message{}
+	if err := rsp.Decode(resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	ids := pappl.Ints(rsp.Job, "job-id")
+	if goipp.Status(rsp.Code) != goipp.StatusOk || len(ids) != 1 {
+		t.Fatalf("Create-Job = %s %v", goipp.Status(rsp.Code), rsp.Job)
+	}
+	return ids[0]
+}
+
+func (f *fake) sendDocument(t *testing.T, id int, format string) goipp.Status {
+	t.Helper()
+	rsp := mustCall(t, f.printerURI, "printer-uri", goipp.OpSendDocument, goipp.Attributes{
+		integer("job-id", id), goipp.MakeAttribute("document-format", goipp.TagMimeType, goipp.String(format)),
+		goipp.MakeAttribute("last-document", goipp.TagBoolean, goipp.Boolean(true)),
+	}, nil)
+	return goipp.Status(rsp.Code)
+}
+
+func (f *fake) jobState(t *testing.T, id int) int {
+	t.Helper()
+	rsp := mustCall(t, f.printerURI, "printer-uri", goipp.OpGetJobAttributes, goipp.Attributes{integer("job-id", id)}, nil)
+	return pappl.Ints(rsp.Job, "job-state")[0]
+}
+
+func TestHoldNewJobs(t *testing.T) {
+	f := newFake(t, papplfake.Options{})
+	c := pappl.New(f.system)
+	ctx := deadline(t)
+	sub := f.subscribe(t, false, ippnotify.EventPrinterConfigChanged)
+	before := f.createJob(t, "") // created before the hold: not held
+	if err := c.HoldNewJobs(ctx, f.printerURI); err != nil {
+		t.Fatal(err)
+	}
+	var ie *pappl.IPPError
+	if err := c.HoldNewJobs(ctx, f.printerURI); !errors.As(err, &ie) || ie.Status != goipp.StatusErrorNotPossible {
+		t.Errorf("second Hold-New-Jobs = %v, want not-possible", err)
+	}
+	ps, err := c.Printers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps) != 1 || !ps[0].HoldNewJobs {
+		t.Errorf("printers = %+v, want hold-new-jobs in printer-state-reasons", ps)
+	}
+	rsp, err := getNotifications(ctx, f.printerURI, sub, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := events(rsp); len(ev) != 1 || pappl.First(ev[0], "notify-subscribed-event") != ippnotify.EventPrinterConfigChanged {
+		t.Errorf("events after the hold = %v, want one printer-config-changed", ev)
+	}
+
+	pdf, raster, until := f.createJob(t, ""), f.createJob(t, ""), f.createJob(t, "indefinite")
+	empty := f.createJob(t, "")
+	if st := f.sendDocument(t, before, "application/pdf"); st != goipp.StatusOk {
+		t.Errorf("Send-Document on the job from before the hold = %s", st)
+	}
+	if st := f.sendDocument(t, pdf, "application/pdf"); st != goipp.StatusOk {
+		t.Errorf("Send-Document pdf while holding = %s, want ok", st)
+	}
+	if st := f.sendDocument(t, raster, "image/pwg-raster"); st != goipp.StatusErrorNotAcceptingJobs {
+		t.Errorf("Send-Document raster while holding = %s, want not-accepting-jobs", st)
+	}
+	if st := f.sendDocument(t, until, "application/pdf"); st != goipp.StatusOk {
+		t.Errorf("Send-Document hold-until = %s, want ok", st)
+	}
+	for id, want := range map[int]int{before: 9, pdf: 4, raster: 8, until: 4, empty: 4} {
+		if got := f.jobState(t, id); got != want {
+			t.Errorf("job %d state before release = %d, want %d", id, got, want)
+		}
+	}
+
+	if err := c.ReleaseHeldNewJobs(ctx, f.printerURI); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReleaseHeldNewJobs(ctx, f.printerURI); !errors.As(err, &ie) || ie.Status != goipp.StatusErrorNotPossible {
+		t.Errorf("second Release-Held-New-Jobs = %v, want not-possible", err)
+	}
+	for id, want := range map[int]int{pdf: 9, until: 4, empty: 3} {
+		if got := f.jobState(t, id); got != want {
+			t.Errorf("job %d state after release = %d, want %d", id, got, want)
+		}
+	}
+	if p := f.sys.Printers()[0]; p.HoldNewJobs {
+		t.Errorf("printer = %+v, want released", p)
+	}
+	if h, r := f.sys.HoldCalls(), f.sys.ReleaseCalls(); h != 2 || r != 2 {
+		t.Errorf("HoldCalls, ReleaseCalls = %d, %d; want 2, 2", h, r)
+	}
+}
+
+// A printer subscription to job events gets them for every job on the queue.
+func TestPrinterJobSubscription(t *testing.T) {
+	f := newFake(t, papplfake.Options{})
+	sub := f.subscribe(t, false, ippnotify.EventJobStateChanged, ippnotify.EventJobCompleted)
+	id := f.createJob(t, "")
+	if st := f.sendDocument(t, id, "application/pdf"); st != goipp.StatusOk {
+		t.Fatal(st)
+	}
+	rsp, err := getNotifications(deadline(t), f.printerURI, sub, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := events(rsp)
+	if len(ev) == 0 {
+		t.Fatal("no job events")
+	}
+	last := ev[len(ev)-1]
+	if pappl.First(last, "notify-subscribed-event") != ippnotify.EventJobCompleted ||
+		pappl.Ints(last, "job-id")[0] != id || pappl.Ints(last, "job-state")[0] != 9 {
+		t.Errorf("events = %v, want job events for job %d ending in job-completed, state 9", ev, id)
+	}
+}

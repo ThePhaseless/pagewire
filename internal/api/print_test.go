@@ -674,3 +674,80 @@ func TestPrinterErrorDetailIsGeneric(t *testing.T) {
 		t.Fatalf("detail %q leaks the raw error", p.Detail)
 	}
 }
+
+// busyFake is a Deps.Busy fake: it records each call and counts the
+// releases, however often a done runs.
+type busyFake struct {
+	mu       sync.Mutex
+	calls    []string // "kind/id"
+	released int
+}
+
+func (b *busyFake) busy(kind, id string) func() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, kind+"/"+id)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.released++
+		})
+	}
+}
+
+func (b *busyFake) state() ([]string, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.calls), b.released
+}
+
+func TestPrintDeviceRestarting(t *testing.T) {
+	var asked []string
+	e := newEnv(t, func(d *Deps) {
+		d.Refuse = func(kind, id string) string {
+			asked = append(asked, kind+"/"+id)
+			return "MFP restarts once the work in progress ends; try again after the restart"
+		}
+	})
+	rec := e.do("POST", printPath, strings.NewReader("not read"), "Content-Type", "multipart/form-data; boundary=x")
+	p := wantProblem(t, rec, 503, "device-restarting")
+	if p.Detail != "MFP restarts once the work in progress ends; try again after the restart" {
+		t.Fatalf("detail %q", p.Detail)
+	}
+	if !slices.Equal(asked, []string{device.ActivityUpload + "/p1"}) || len(e.printer.submitted) != 0 {
+		t.Fatalf("Refuse asked %v, submitted %d", asked, len(e.printer.submitted))
+	}
+}
+
+func TestPrintNotRefused(t *testing.T) {
+	e := newEnv(t, func(d *Deps) { d.Refuse = func(string, string) string { return "" } })
+	if code, body := e.print([3]string{"options", "", goodOptions}, [3]string{"file", "a.pdf", samplePDF}); code != 202 {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestPrintBusyReleased(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"success", nil, 202},
+		{"error", errors.New("ipp: printer gone"), 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &busyFake{}
+			e := newEnv(t, func(d *Deps) { d.Busy = b.busy })
+			e.printer.submitErr = tc.err
+			if code, body := e.print([3]string{"options", "", goodOptions}, [3]string{"file", "a.pdf", samplePDF}); code != tc.code {
+				t.Fatalf("%d %s", code, body)
+			}
+			calls, released := b.state()
+			if !slices.Equal(calls, []string{device.ActivityUpload + "/p1"}) || released != 1 {
+				t.Fatalf("Busy calls %v, released %d; want one upload/p1, released once", calls, released)
+			}
+		})
+	}
+}

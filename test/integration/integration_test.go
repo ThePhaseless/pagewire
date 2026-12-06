@@ -1,9 +1,9 @@
 //go:build integration
 
-// Package integration runs the device pod's real daemons from compose.test.yaml
-// (dbus, avahi, ippeveprinter, AirSane with the SANE test backend,
-// ps-printer-app and the agent, all on the host network) and plays the
-// control plane for the agent. See README.md.
+// Package integration runs the device container from compose.test.yaml (s6,
+// dbus, avahi, ippeveprinter, AirSane with the SANE test backend,
+// ps-printer-app from a driver bundle and the agent, all on the host network)
+// and plays the panel for its agent. See README.md.
 package integration
 
 import (
@@ -36,7 +36,7 @@ import (
 	"github.com/ThePhaseless/pagewire/internal/scanning"
 )
 
-// Fixed host ports from compose.test.yaml.
+// Fixed host ports from compose.test.yaml and the spec below.
 const (
 	controlPlaneAddr = "127.0.0.1:18081"
 	papplSystemURI   = "ipp://127.0.0.1:18001/ipp/system"
@@ -44,22 +44,46 @@ const (
 	airsaneWebURL    = "http://127.0.0.1:18090"
 	simPrinterURI    = "ipp://127.0.0.1:18631/ipp/print"
 	simPrinter2URI   = "ipp://127.0.0.1:18632/ipp/print" // the two-queue print test's second device
+	simPrinter2Addr  = "127.0.0.1:18632"
 	queueName        = "it"
+	workloadName     = "it" // PAGEWIRE_DEVICE_NAME in compose.test.yaml
+	simLocation      = "Integration test"
 )
 
-// controlPlane answers agent reports with its DesiredState and keeps the
-// latest report. Like the controller, it holds a report that asks to wait
-// (AgentReport.Wait) for the version the agent holds, until setDefaults
-// changes the state, device.AgentWait passes or the request ends.
-type controlPlane struct {
-	token   string
-	desired device.DesiredState
+// wantPorts are compose.test.yaml's PAGEWIRE_IPP_PORT, PAGEWIRE_IPPUSB_PORTS and PAGEWIRE_ESCL_PORT.
+var wantPorts = device.Ports{IPP: 18001, IPPUSBMin: 18600, IPPUSBMax: 18609, ESCL: 18090}
 
-	mu       sync.Mutex
-	changed  chan struct{} // closed and replaced by setDefaults and setQueues
-	reported chan struct{} // closed and replaced by each report
-	latest   *device.AgentReport
-	errs     []string
+// testSpec is the device spec the panel would send: one ps printer (a fixed
+// fake USB key, never attached; its queues print to ippeveprinter), two
+// simulated printers and the simulated scanner. it-sim-2 has an empty
+// location, so its env file holds only a newline.
+func testSpec() *device.Spec {
+	return &device.Spec{
+		Mode: device.ModeUSB,
+		Node: workloadName,
+		Printers: []device.PrinterSpec{
+			{ID: "it-ps", Family: "ps", USB: device.USBKey{VendorID: "ffff", ProductID: "0001", Serial: "it"}},
+			{ID: "it-ps-2", Family: "ps", USB: device.USBKey{VendorID: "ffff", ProductID: "0001", Serial: "it-2"}},
+			{ID: "it-sim", Family: "sim", Name: "pagewire-it-sim", Location: simLocation, Port: 18631},
+			{ID: "it-sim-2", Family: "sim", Name: "pagewire-it-sim-2", Location: "", Port: 18632},
+		},
+		Scanners: []device.ScannerSpec{{ID: "it-scan", Family: "sim"}},
+	}
+}
+
+// controlPlane answers agent reports with its DesiredState and keeps every
+// report. Like the panel, it holds a report that asks to wait
+// (AgentReport.Wait) for the version the agent holds, until update changes
+// the state, device.AgentWait passes or the request ends.
+type controlPlane struct {
+	token string
+
+	mu      sync.Mutex
+	desired device.DesiredState
+	changed chan struct{} // closed and replaced by update
+	reports []device.AgentReport
+	subs    []chan struct{} // poked on each report
+	errs    []string
 }
 
 func (cp *controlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -80,11 +104,10 @@ func (cp *controlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cp.mu.Lock()
-	cp.latest = &rep
-	if cp.reported != nil {
-		close(cp.reported)
+	cp.reports = append(cp.reports, rep)
+	for _, ch := range cp.subs {
+		poke(ch)
 	}
-	cp.reported = make(chan struct{})
 	desired, changed := cp.desiredLocked()
 	cp.mu.Unlock()
 	if rep.Wait && rep.DesiredVersion == desired.Version {
@@ -104,7 +127,7 @@ func (cp *controlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // desiredLocked is the desired state with its Version, and the channel
-// setDefaults closes when it changes; cp.mu must be held.
+// update closes when it changes; cp.mu must be held.
 func (cp *controlPlane) desiredLocked() (device.DesiredState, <-chan struct{}) {
 	if cp.changed == nil {
 		cp.changed = make(chan struct{})
@@ -114,55 +137,76 @@ func (cp *controlPlane) desiredLocked() (device.DesiredState, <-chan struct{}) {
 	return d, cp.changed
 }
 
-// setDefaults changes the queue defaults the agent is told to keep, and
-// releases held reports.
-func (cp *controlPlane) setDefaults(d device.PrintSettings) {
+// update changes the desired state and releases held reports. f gets a copy
+// of the spec to change, so a state already handed out never changes; the
+// hashes follow the spec, because the version leaves the spec to them.
+func (cp *controlPlane) update(f func(ds *device.DesiredState, spec *device.Spec)) {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
-	q := slices.Clone(cp.desired.Queues)
-	q[0].Defaults = d
-	cp.desired.Queues = q
+	spec := *cp.desired.Spec
+	spec.Printers, spec.Scanners = slices.Clone(spec.Printers), slices.Clone(spec.Scanners)
+	ds := cp.desired
+	ds.Queues = slices.Clone(ds.Queues)
+	f(&ds, &spec)
+	spec.Hash = device.SpecHash(&spec)
+	ds.Spec, ds.Hash = &spec, spec.Hash
+	cp.desired = ds
 	if cp.changed != nil {
 		close(cp.changed)
 	}
 	cp.changed = make(chan struct{})
 }
 
-// setQueues replaces the queues the agent is told to keep, and releases held
-// reports.
 func (cp *controlPlane) setQueues(q []device.QueueSpec) {
-	cp.mu.Lock()
-	defer cp.mu.Unlock()
-	cp.desired.Queues = q
-	if cp.changed != nil {
-		close(cp.changed)
-	}
-	cp.changed = make(chan struct{})
+	cp.update(func(ds *device.DesiredState, _ *device.Spec) { ds.Queues = q })
 }
 
-// waitAgent waits, report by report, for an agent report that ok accepts,
-// failing after d.
-func (cp *controlPlane) waitAgent(ctx context.Context, t *testing.T, d time.Duration, what string, ok func(*device.AgentReport) bool) *device.AgentReport {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, d)
-	defer cancel()
-	for {
+func (cp *controlPlane) setDefaults(d device.PrintSettings) {
+	cp.update(func(ds *device.DesiredState, _ *device.Spec) { ds.Queues[0].Defaults = d })
+}
+
+// events returns a channel poked on every report until the test ends: the
+// event source for waits on the agent.
+func (cp *controlPlane) events(t *testing.T) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	cp.mu.Lock()
+	cp.subs = append(cp.subs, ch)
+	cp.mu.Unlock()
+	t.Cleanup(func() {
 		cp.mu.Lock()
-		rep := cp.latest
-		if cp.reported == nil {
-			cp.reported = make(chan struct{})
-		}
-		next := cp.reported
-		cp.mu.Unlock()
-		if rep != nil && ok(rep) {
-			return rep
-		}
-		select {
-		case <-next:
-		case <-ctx.Done():
-			t.Fatalf("no agent report with %s within %s; last %+v", what, d, rep)
-		}
+		defer cp.mu.Unlock()
+		cp.subs = slices.DeleteFunc(cp.subs, func(c chan struct{}) bool { return c == ch })
+	})
+	return ch
+}
+
+// latest is the last report, or nil.
+func (cp *controlPlane) latest() *device.AgentReport {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.reports) == 0 {
+		return nil
 	}
+	r := cp.reports[len(cp.reports)-1]
+	return &r
+}
+
+// since is every report from index i on, and the next index.
+func (cp *controlPlane) since(i int) ([]device.AgentReport, int) {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	return slices.Clone(cp.reports[min(i, len(cp.reports)):]), len(cp.reports)
+}
+
+// awaitReport waits, report by report, for a report that ok accepts.
+func (cp *controlPlane) awaitReport(ctx context.Context, t *testing.T, events <-chan struct{}, d time.Duration, what string, ok func(*device.AgentReport) bool) *device.AgentReport {
+	t.Helper()
+	var rep *device.AgentReport
+	await(ctx, t, d, "an agent report with "+what, events, func() (bool, string) {
+		rep = cp.latest()
+		return rep != nil && ok(rep), fmt.Sprintf("last %+v", rep)
+	})
+	return rep
 }
 
 func (cp *controlPlane) fail(msg string) {
@@ -171,14 +215,14 @@ func (cp *controlPlane) fail(msg string) {
 	cp.errs = append(cp.errs, msg)
 }
 
-func (cp *controlPlane) report() (*device.AgentReport, []string) {
+func (cp *controlPlane) errors() []string {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
-	return cp.latest, slices.Clone(cp.errs)
+	return slices.Clone(cp.errs)
 }
 
 func TestDevicePod(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute) // below go test's default 10 m
 	defer cancel()
 
 	raw, err := os.ReadFile("token")
@@ -190,26 +234,10 @@ func TestDevicePod(t *testing.T) {
 		t.Fatal("test/integration/token is empty")
 	}
 
-	driver := genericPostScriptDriver(ctx, t)
-	t.Logf("PAPPL driver: %s", driver)
-
-	want := device.QueueSpec{
-		ID:        queueName,
-		Name:      queueName,
-		Location:  "Integration test",
-		Driver:    driver,
-		DeviceURI: "cups:" + simPrinterURI,
-		Schemes:   []string{"ipp"},
-		// The agent's own printer app, named by the controller in production.
-		SystemURI: papplSystemURI,
-		Device:    device.USBDevice{DeviceID: "MFG:Generic;MDL:PostScript Printer;CMD:POSTSCRIPT;"},
-		Defaults:  device.PrintSettings{Media: "iso_a4_210x297mm", Sides: "one-sided"},
-	}
-	cp := &controlPlane{token: token, desired: device.DesiredState{
-		Hash:   "it",
-		Queues: []device.QueueSpec{want},
-		Browse: device.BrowseTypes,
-	}}
+	spec := testSpec()
+	spec.Hash = device.SpecHash(spec)
+	cp := &controlPlane{token: token, desired: device.DesiredState{Hash: spec.Hash, Spec: spec, Browse: device.BrowseTypes}}
+	reports := cp.events(t)
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", controlPlaneAddr)
 	if err != nil {
 		t.Fatalf("listen as the control plane: %v", err)
@@ -218,18 +246,35 @@ func TestDevicePod(t *testing.T) {
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 
-	// The agent backs off up to 30 s while the control plane is down, then
-	// reconciles and reports as soon as something changes.
-	rep := waitReport(ctx, t, cp, want, 120*time.Second)
-	if rep.PodUID != "it" {
-		t.Errorf("podUid = %q, want it", rep.PodUID)
+	// ps-printer-app starts once the agent has pulled the ps bundle from the
+	// local registry, so its driver is known only then.
+	driver := genericPostScriptDriver(ctx, t, reports)
+	t.Logf("PAPPL driver: %s", driver)
+
+	want := device.QueueSpec{
+		ID:        "it-ps",
+		Name:      queueName,
+		Location:  simLocation,
+		Driver:    driver,
+		DeviceURI: "cups:" + simPrinterURI,
+		Schemes:   []string{"ipp"},
+		// The catalog port the panel names; the agent maps it to PAGEWIRE_IPP_PORT.
+		SystemURI: device.PAPPLSystemURI(8001),
+		Device:    device.USBDevice{DeviceID: "MFG:Generic;MDL:PostScript Printer;CMD:POSTSCRIPT;"},
+		Defaults:  device.PrintSettings{Media: "iso_a4_210x297mm", Sides: "one-sided"},
+	}
+	cp.setQueues([]device.QueueSpec{want})
+
+	rep := waitReport(ctx, t, cp, reports, want, 120*time.Second)
+	if rep.Workload != workloadName {
+		t.Errorf("workload = %q, want %s", rep.Workload, workloadName)
 	}
 	// An agent built before the long-poll sends neither, and the hold checks below would pass on its 5 s cycle.
 	if rep.Instance == "" || rep.Seq == 0 {
 		t.Errorf("report instance %q seq %d, want an event-driven agent", rep.Instance, rep.Seq)
 	}
-	if q := rep.Queues[0]; q.ID != queueName || q.DeviceURI != "cups:"+simPrinterURI {
-		t.Errorf("queue %+v, want id %s and device URI cups:%s", q, queueName, simPrinterURI)
+	if q := rep.Queues[0]; q.ID != want.ID || q.DeviceURI != "cups:"+simPrinterURI || !strings.HasPrefix(q.PrinterURI, "ipp://127.0.0.1:18001/") {
+		t.Errorf("queue %+v, want id %s, device URI cups:%s and a printer URI on port 18001", q, want.ID, simPrinterURI)
 	}
 	queueURI := rep.Queues[0].PrinterURI
 	t.Logf("PAPPL queue: %s", queueURI)
@@ -239,18 +284,43 @@ func TestDevicePod(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Phase running means every planned service is up: printer-app-ps,
+	// sim-printer-0 and -1 and airsane, each started by its template from the
+	// env files Go wrote. ps-printer-app answering proves the bundle installed.
+	t.Run("report shows the device running", func(t *testing.T) {
+		rep := cp.awaitReport(ctx, t, reports, 60*time.Second, "phase running", func(r *device.AgentReport) bool {
+			return r.Phase == device.PhaseRunning
+		})
+		if rep.Ports != wantPorts {
+			t.Errorf("ports %+v, want %+v", rep.Ports, wantPorts)
+		}
+		if strings.Contains(rep.Message, "driver") {
+			t.Errorf("message %q, want no driver problem", rep.Message)
+		}
+		if len(rep.Drains) != 0 || len(rep.USBDenied) != 0 {
+			t.Errorf("drains %+v, usbDenied %v; want none", rep.Drains, rep.USBDenied)
+		}
+		if _, err := pappl.New(papplSystemURI).Printers(ctx); err != nil {
+			t.Errorf("ps-printer-app from the ps bundle: %v", err)
+		}
+		// it-sim-2's env/LOCATION holds only "\n": the template reads it as "".
+		if loc, err := printerLocation(ctx, simPrinter2URI); err != nil || loc != "" {
+			t.Errorf("it-sim-2 printer-location %q, %v; want empty", loc, err)
+		}
+	})
+
 	t.Run("print through PAPPL to ippeveprinter", func(t *testing.T) {
 		before := completedJobs(ctx, t, simPrinterURI)
 		// ps-printer-app's queue pushes printer events: one fires within 10 s of a submit.
 		w := startWatch(ctx, t, printing.New(queueURI).Watch)
 		w.waitSubscribed(ctx, t, "the PAPPL queue")
 		submitted := time.Now()
-		printAndWait(ctx, t, queueURI, sample)
+		printAndWatch(ctx, t, queueURI, sample, 60*time.Second)
 		w.firedWithin(ctx, t, submitted, 10*time.Second, "a printer event from the PAPPL queue")
 		// The PAPPL job completes once the CUPS ipp backend has ended, and that
 		// backend waits for ippeveprinter's job (waitjob), so the job below is
 		// there at once.
-		waitFor(ctx, t, 60*time.Second, "a new completed job on ippeveprinter", func() (bool, string) {
+		await(ctx, t, 60*time.Second, "a new completed job on ippeveprinter", simJobPoll(ctx), func() (bool, string) {
 			n := completedJobs(ctx, t, simPrinterURI)
 			return n > before, fmt.Sprintf("%d completed jobs, %d before", n, before)
 		})
@@ -261,7 +331,7 @@ func TestDevicePod(t *testing.T) {
 		// subscription in a way the controller falls back to polling for.
 		w := startWatch(ctx, t, printing.New(simPrinterURI).Watch)
 		var subscribed bool
-		waitFor(ctx, t, 10*time.Second, "ippeveprinter to answer the subscription", func() (bool, string) {
+		await(ctx, t, 10*time.Second, "ippeveprinter to answer the subscription", w.ev, func() (bool, string) {
 			if w.calls() > 0 {
 				subscribed = true
 				return true, ""
@@ -296,8 +366,9 @@ func TestDevicePod(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// The _uscan._tcp advertisement can come before AirSane accepts connections.
-				waitFor(ctx, t, 60*time.Second, "AirSane eSCL to accept connections", func() (bool, string) {
+				// The _uscan._tcp advertisement can come before AirSane accepts
+				// connections; the agent's reports carry the next look.
+				await(ctx, t, 60*time.Second, "AirSane eSCL to accept connections", reports, func() (bool, string) {
 					if _, err := s.Capabilities(ctx); err != nil {
 						return false, err.Error()
 					}
@@ -321,6 +392,8 @@ func TestDevicePod(t *testing.T) {
 	t.Run("queue defaults read back", func(t *testing.T) {
 		c := pappl.New(papplSystemURI)
 		q := onlyQueue(ctx, t, c)
+		w := startWatch(ctx, t, printing.New(q.URI).Watch) // printer-config-changed
+		w.waitSubscribed(ctx, t, "the PAPPL queue")
 		fitted, dropped := device.FitPrint(otherDefaults(q.Caps), q.Caps)
 		if len(dropped) != 0 {
 			t.Fatalf("dropped %+v from values the queue reports", dropped)
@@ -335,8 +408,8 @@ func TestDevicePod(t *testing.T) {
 			return slices.ContainsFunc(rejected, func(a goipp.Attribute) bool { return slices.Contains(attrs, a.Name) })
 		}
 		t.Logf("refused: %v", rejected)
-		// The agent may still be applying the previous desired defaults: poll.
-		waitFor(ctx, t, 30*time.Second, "every set default to read back", func() (bool, string) {
+		// The agent may still be applying the previous desired defaults.
+		await(ctx, t, 30*time.Second, "every set default to read back", w.ev, func() (bool, string) {
 			got := onlyQueue(ctx, t, c).Caps
 			var bad []string
 			media := []string{"media-default", "media-col-default"}
@@ -369,6 +442,8 @@ func TestDevicePod(t *testing.T) {
 	t.Run("desired change reaches the queue", func(t *testing.T) {
 		c := pappl.New(papplSystemURI)
 		q := onlyQueue(ctx, t, c)
+		w := startWatch(ctx, t, printing.New(q.URI).Watch) // printer-config-changed
+		w.waitSubscribed(ctx, t, "the PAPPL queue")
 		cp.mu.Lock()
 		d := cp.desired.Queues[0].Defaults
 		cp.mu.Unlock()
@@ -382,7 +457,7 @@ func TestDevicePod(t *testing.T) {
 			d.Media = q.Caps.Media[i]
 		}
 		cp.setDefaults(d)
-		waitFor(ctx, t, 5*time.Second, "media-default "+d.Media+" on the queue", func() (bool, string) {
+		await(ctx, t, 5*time.Second, "media-default "+d.Media+" on the queue", w.ev, func() (bool, string) {
 			got := onlyQueue(ctx, t, c).Caps.MediaDefault
 			return got == d.Media, "media-default " + got
 		})
@@ -502,7 +577,7 @@ func TestDevicePod(t *testing.T) {
 		first := cp.desired.Queues[0]
 		cp.mu.Unlock()
 		second := first
-		second.ID, second.Name, second.DeviceURI = queueName+"-2", queueName+"-2", "cups:"+simPrinter2URI
+		second.ID, second.Name, second.DeviceURI = "it-ps-2", queueName+"-2", "cups:"+simPrinter2URI
 		ok := func(r *device.AgentReport) bool {
 			return len(r.Queues) == 2 && !slices.ContainsFunc(r.Queues, func(q device.QueueResult) bool {
 				return q.State != device.QueueOK || q.PrinterURI == ""
@@ -512,10 +587,10 @@ func TestDevicePod(t *testing.T) {
 		// Back to one queue for the subtests after this one, which expect it.
 		t.Cleanup(func() {
 			cp.setQueues([]device.QueueSpec{first})
-			cp.waitAgent(ctx, t, 30*time.Second, "one queue", func(r *device.AgentReport) bool { return len(r.Queues) == 1 })
+			cp.awaitReport(ctx, t, reports, 30*time.Second, "one queue", func(r *device.AgentReport) bool { return len(r.Queues) == 1 })
 			onlyQueue(ctx, t, pappl.New(papplSystemURI))
 		})
-		rep := cp.waitAgent(ctx, t, 30*time.Second, "both queues ok", ok)
+		rep := cp.awaitReport(ctx, t, reports, 30*time.Second, "both queues ok", ok)
 		// Parallel subtests start together once this function returns.
 		for _, q := range rep.Queues {
 			t.Run(q.ID, func(t *testing.T) {
@@ -523,6 +598,105 @@ func TestDevicePod(t *testing.T) {
 				printAndWatch(ctx, t, q.PrinterURI, sample, 60*time.Second)
 			})
 		}
+	})
+
+	// After the two-queue subtest, the only user of it-sim-2. Removing it
+	// renames no other sim-printer service, so nothing else restarts.
+	t.Run("removed simulated printer closes its port", func(t *testing.T) {
+		cp.update(func(_ *device.DesiredState, s *device.Spec) {
+			s.Printers = slices.DeleteFunc(s.Printers, func(p device.PrinterSpec) bool { return p.ID == "it-sim-2" })
+		})
+		await(ctx, t, 60*time.Second, "port 18632 closed", reports, func() (bool, string) {
+			c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", simPrinter2Addr)
+			if err != nil {
+				return true, ""
+			}
+			_ = c.Close()
+			return false, "still accepting connections"
+		})
+	})
+
+	// A changed location restarts sim-printer-0 (s6 r), but only once the job
+	// it prints has ended. ippeveprinter cannot pause, takes one job at a
+	// time, "prints" each for 5-15 s and forgets its jobs on a restart, so the
+	// job must never be seen canceled or aborted, and is followed until the
+	// restart.
+	t.Run("restart waits for the job", func(t *testing.T) {
+		c := printing.New(simPrinterURI)
+		id, err := c.Submit(ctx, "sample.pdf", "it", "application/pdf", bytes.NewReader(sample), printing.PrintOptions{Copies: 1})
+		if err != nil {
+			t.Fatalf("submit to %s: %v", simPrinterURI, err)
+		}
+		f := followJob(ctx, t, c, id)
+		newLocation := simLocation + " moved"
+		_, from := cp.since(1 << 30)
+		cp.update(func(_ *device.DesiredState, s *device.Spec) {
+			for i := range s.Printers {
+				if s.Printers[i].ID == "it-sim" {
+					s.Printers[i].Location = newLocation
+				}
+			}
+		})
+		waiting := func(r device.AgentReport) bool {
+			return slices.ContainsFunc(r.Drains, func(d device.Drain) bool {
+				return d.Scope == "sim-printer-0" && slices.Contains(d.Waiting, device.Activity{Kind: device.ActivityJob, ID: "it-sim", Job: id})
+			})
+		}
+		await(ctx, t, 60*time.Second, fmt.Sprintf("a sim-printer-0 drain waiting for job %d", id), reports, func() (bool, string) {
+			reps, _ := cp.since(from)
+			if slices.ContainsFunc(reps, waiting) {
+				return true, ""
+			}
+			if r := cp.latest(); r != nil && len(r.Drains) == 0 {
+				if loc, err := printerLocation(ctx, simPrinterURI); err == nil && loc == newLocation {
+					t.Fatalf("job %d ended before the drain read it; ippeveprinter's processing window is 5-15 s", id)
+				}
+			}
+			return false, fmt.Sprintf("drains %+v", cp.latest().Drains)
+		})
+		if loc, err := printerLocation(ctx, simPrinterURI); err != nil || loc != simLocation {
+			t.Errorf("printer-location during the drain %q, %v; want the old %q", loc, err, simLocation)
+		}
+		if j, err := c.Job(ctx, id); err != nil || (j.State != "pending" && j.State != "processing") {
+			t.Errorf("job %d at the drain report: %+v, %v; want pending or processing", id, j, err)
+		}
+		cp.awaitReport(ctx, t, reports, 60*time.Second, "no drains", func(r *device.AgentReport) bool { return len(r.Drains) == 0 })
+		await(ctx, t, 60*time.Second, "the new printer-location on ippeveprinter", reports, func() (bool, string) {
+			loc, err := printerLocation(ctx, simPrinterURI)
+			return err == nil && loc == newLocation, fmt.Sprintf("%q, %v", loc, err)
+		})
+		// The follower already failed the test on canceled or aborted; a
+		// restarted ippeveprinter has forgotten the job (not-found).
+		states := f.stop()
+		t.Logf("job %d as followed: %v", id, states)
+		if bad := slices.DeleteFunc(states, func(s string) bool {
+			return slices.Contains([]string{"pending", "processing", "completed", "not-found", "unreachable"}, s)
+		}); len(bad) > 0 {
+			t.Errorf("job %d was %v; want only pending, processing, completed or gone after the restart", id, bad)
+		}
+	})
+
+	// A panel scan holds back an airsane restart: adding an airsane scanner
+	// changes dll.conf, so airsane must restart, and the drain waits for the
+	// scan the panel reports in Activity.
+	t.Run("panel activity is waited for", func(t *testing.T) {
+		scan := device.Activity{Kind: device.ActivityScan, ID: "it-scan"}
+		cp.update(func(ds *device.DesiredState, s *device.Spec) {
+			ds.Activity = []device.Activity{scan}
+			s.Scanners = append(s.Scanners, device.ScannerSpec{
+				ID: "it-scan-usb", Family: "airsane", SaneBackends: []string{"pixma"},
+				USB: device.USBKey{VendorID: "ffff", ProductID: "0002", Serial: "it"},
+			})
+		})
+		cp.awaitReport(ctx, t, reports, 60*time.Second, "an airsane drain waiting for the panel scan", func(r *device.AgentReport) bool {
+			return slices.ContainsFunc(r.Drains, func(d device.Drain) bool {
+				return d.Scope == "airsane" && slices.Contains(d.Waiting, scan)
+			})
+		})
+		cp.update(func(ds *device.DesiredState, _ *device.Spec) { ds.Activity = nil })
+		cp.awaitReport(ctx, t, reports, 60*time.Second, "the airsane drain ended", func(r *device.AgentReport) bool {
+			return !slices.ContainsFunc(r.Drains, func(d device.Drain) bool { return d.Scope == "airsane" })
+		})
 	})
 
 	// Last, because the queue comes back as a new printer: the agent's system
@@ -537,7 +711,7 @@ func TestDevicePod(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.firedWithin(ctx, t, deleted, 5*time.Second, "a system event for the delete")
-		waitFor(ctx, t, time.Until(deleted.Add(5*time.Second)), "the agent to re-create the queue", func() (bool, string) {
+		await(ctx, t, time.Until(deleted.Add(5*time.Second)), "the agent to re-create the queue", w.ev, func() (bool, string) {
 			printers, err := c.Printers(ctx)
 			if err != nil {
 				return false, err.Error()
@@ -546,15 +720,106 @@ func TestDevicePod(t *testing.T) {
 		})
 	})
 
-	if _, errs := cp.report(); len(errs) > 0 {
+	if errs := cp.errors(); len(errs) > 0 {
 		t.Errorf("control plane saw bad agent requests: %v", errs)
 	}
 }
 
+// jobFollower records each state of one ippeveprinter job, read on every
+// simJobPoll tick, and fails the test on canceled or aborted.
+type jobFollower struct {
+	mu     sync.Mutex
+	states []string
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func followJob(ctx context.Context, t *testing.T, c *printing.Client, id int) *jobFollower {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	f := &jobFollower{cancel: cancel, done: make(chan struct{})}
+	t.Cleanup(func() { f.stop() })
+	tick := simJobPoll(ctx)
+	go func() {
+		defer close(f.done)
+		for {
+			state := "unreachable" // the restart window
+			j, err := c.Job(ctx, id)
+			switch {
+			case err == nil:
+				state = j.State
+			case errors.Is(err, printing.ErrNotFound):
+				state = "not-found"
+			}
+			if state == "canceled" || state == "aborted" {
+				t.Errorf("job %d on ippeveprinter ended %s: %v", id, state, j.Reasons)
+			}
+			f.mu.Lock()
+			if len(f.states) == 0 || f.states[len(f.states)-1] != state {
+				f.states = append(f.states, state)
+			}
+			f.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick:
+			}
+		}
+	}()
+	return f
+}
+
+// stop ends the following and returns the states seen, each change once.
+func (f *jobFollower) stop() []string {
+	f.cancel()
+	<-f.done
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.states)
+}
+
+// printerLocation reads printer-location with Get-Printer-Attributes.
+func printerLocation(ctx context.Context, uri string) (string, error) {
+	m := goipp.NewRequest(goipp.DefaultVersion, goipp.OpGetPrinterAttributes, 1)
+	m.Operation.Add(goipp.MakeAttribute("attributes-charset", goipp.TagCharset, goipp.String("utf-8")))
+	m.Operation.Add(goipp.MakeAttribute("attributes-natural-language", goipp.TagLanguage, goipp.String("en")))
+	m.Operation.Add(goipp.MakeAttribute("printer-uri", goipp.TagURI, goipp.String(uri)))
+	m.Operation.Add(goipp.MakeAttribute("requested-attributes", goipp.TagKeyword, goipp.String("printer-location")))
+	enc, err := m.EncodeBytes()
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.Replace(uri, "ipp://", "http://", 1), bytes.NewReader(enc))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", goipp.ContentType)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %s", resp.Status)
+	}
+	rsp := &goipp.Message{}
+	if err := rsp.Decode(io.LimitReader(resp.Body, 1<<20)); err != nil {
+		return "", err
+	}
+	for _, at := range rsp.Printer {
+		if at.Name == "printer-location" && len(at.Values) > 0 {
+			return at.Values[0].V.String(), nil
+		}
+	}
+	return "", nil
+}
+
 // watcher runs an IPP notification watch until the test ends and records
-// when changed was called; the first call follows the subscribe.
+// when changed was called; the first call follows the subscribe. ev is poked
+// on each call and closed when the watch returns.
 type watcher struct {
 	n    atomic.Int32
+	ev   chan struct{}
 	mu   sync.Mutex
 	at   []time.Time
 	err  error
@@ -563,7 +828,7 @@ type watcher struct {
 
 func startWatch(ctx context.Context, t *testing.T, watch func(context.Context, func()) error) *watcher {
 	t.Helper()
-	w := &watcher{}
+	w := &watcher{ev: make(chan struct{}, 1)}
 	wctx, cancel := context.WithCancel(ctx)
 	exited := make(chan struct{})
 	go func() {
@@ -573,10 +838,12 @@ func startWatch(ctx context.Context, t *testing.T, watch func(context.Context, f
 			w.at = append(w.at, time.Now())
 			w.mu.Unlock()
 			w.n.Add(1)
+			poke(w.ev)
 		})
 		w.mu.Lock()
 		w.err, w.done = err, true
 		w.mu.Unlock()
+		close(w.ev)
 	}()
 	t.Cleanup(func() { cancel(); <-exited })
 	return w
@@ -593,7 +860,7 @@ func (w *watcher) result() (bool, error) {
 
 func (w *watcher) waitSubscribed(ctx context.Context, t *testing.T, what string) {
 	t.Helper()
-	waitFor(ctx, t, 10*time.Second, "a subscription on "+what, func() (bool, string) {
+	await(ctx, t, 10*time.Second, "a subscription on "+what, w.ev, func() (bool, string) {
 		if done, err := w.result(); done {
 			t.Fatalf("watch on %s returned: %v", what, err)
 		}
@@ -604,7 +871,7 @@ func (w *watcher) waitSubscribed(ctx context.Context, t *testing.T, what string)
 // firedWithin fails unless changed was called after from and by from+d.
 func (w *watcher) firedWithin(ctx context.Context, t *testing.T, from time.Time, d time.Duration, what string) {
 	t.Helper()
-	waitFor(ctx, t, time.Until(from.Add(d)), what, func() (bool, string) {
+	await(ctx, t, time.Until(from.Add(d)), what, w.ev, func() (bool, string) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		for _, at := range w.at {
@@ -622,11 +889,13 @@ func (w *watcher) firedWithin(ctx context.Context, t *testing.T, from time.Time,
 // the network (here ippeveprinter), and PAPPL refuses them for any other
 // device. Level 1 drivers come last: their foomatic PPD renders with
 // Ghostscript's pswrite device, which Ghostscript 10 no longer has.
-func genericPostScriptDriver(ctx context.Context, t *testing.T) string {
+func genericPostScriptDriver(ctx context.Context, t *testing.T, reports <-chan struct{}) string {
 	t.Helper()
 	c := pappl.New(papplSystemURI)
 	var drivers []pappl.Driver
-	waitFor(ctx, t, 90*time.Second, "ps-printer-app to list its drivers", func() (bool, string) {
+	// The agent reports the bundle install and the service start; a listing
+	// that fails right after the start is retried at the next report.
+	await(ctx, t, 4*time.Minute, "ps-printer-app to list its drivers", reports, func() (bool, string) {
 		var err error
 		drivers, err = c.FindDrivers(ctx, "")
 		if err != nil {
@@ -662,12 +931,12 @@ func genericPostScriptDriver(ctx context.Context, t *testing.T) string {
 // browsed, and for PAPPL to hold exactly the wanted queue. Checking PAPPL
 // itself matters when the stack is reused: an earlier run's queue reports ok
 // until the agent replaces it.
-func waitReport(ctx context.Context, t *testing.T, cp *controlPlane, want device.QueueSpec, d time.Duration) device.AgentReport {
+func waitReport(ctx context.Context, t *testing.T, cp *controlPlane, reports <-chan struct{}, want device.QueueSpec, d time.Duration) device.AgentReport {
 	t.Helper()
 	var rep device.AgentReport
 	c := pappl.New(papplSystemURI)
-	waitFor(ctx, t, d, "an agent report with the queue ok and both service types", func() (bool, string) {
-		r, _ := cp.report()
+	await(ctx, t, d, "an agent report with the queue ok and both service types", reports, func() (bool, string) {
+		r := cp.latest()
 		if r == nil {
 			return false, "no report yet"
 		}
@@ -759,6 +1028,8 @@ func scannerURL(t *testing.T, services []device.DNSSDService) string {
 	return ""
 }
 
+// printAndWait submits doc to ippeveprinter at uri and waits for the job to
+// complete. ippeveprinter has no job notifications, so simJobPoll paces it.
 func printAndWait(ctx context.Context, t *testing.T, uri string, doc []byte) {
 	t.Helper()
 	c := printing.New(uri)
@@ -766,7 +1037,7 @@ func printAndWait(ctx context.Context, t *testing.T, uri string, doc []byte) {
 	if err != nil {
 		t.Fatalf("submit to %s: %v", uri, err)
 	}
-	waitFor(ctx, t, 60*time.Second, fmt.Sprintf("job %d on %s to complete", id, uri), func() (bool, string) {
+	await(ctx, t, 60*time.Second, fmt.Sprintf("job %d on %s to complete", id, uri), simJobPoll(ctx), func() (bool, string) {
 		j, err := c.Job(ctx, id)
 		if err != nil {
 			return false, err.Error()
@@ -959,25 +1230,53 @@ func ippStatus(rsp *goipp.Message) string {
 	return "IPP " + goipp.Status(rsp.Code).String()
 }
 
-// waitFor polls cond every second until it holds, d passes or ctx ends, and
-// fails with cond's last state on a timeout.
-func waitFor(ctx context.Context, t *testing.T, d time.Duration, what string, cond func() (bool, string)) {
+// await evaluates cond at the start and on each event until it holds, and
+// fails with cond's last state when d or ctx ends: one deadline per wait. A
+// closed events channel stops delivering; the deadline still applies.
+func await(ctx context.Context, t *testing.T, d time.Duration, what string, events <-chan struct{}, cond func() (bool, string)) {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
 	for {
 		ok, state := cond()
 		if ok {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s; last state: %s", d, what, state)
-		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("stopped waiting for %s: %v; last state: %s", what, ctx.Err(), state)
-		case <-tick.C:
+			t.Fatalf("no %s within %s: %v; last state: %s", what, d, ctx.Err(), state)
+		case _, open := <-events:
+			if !open {
+				events = nil
+			}
 		}
 	}
+}
+
+// poke sends on ch without blocking; ch has room for one pending event.
+func poke(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// simJobPoll is the event source for jobs on ippeveprinter: one tick a
+// second until ctx ends.
+func simJobPoll(ctx context.Context) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	// shortcut: ippeveprinter has no IPP notifications; a simulated printer with notifications would make it reactive
+	tick := time.NewTicker(time.Second)
+	go func() {
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				poke(ch)
+			}
+		}
+	}()
+	return ch
 }

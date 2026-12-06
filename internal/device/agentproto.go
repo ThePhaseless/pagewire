@@ -16,21 +16,53 @@ const (
 	// TokenScheme is the Authorization scheme: "Authorization: Bearer <token>".
 	TokenScheme = "Bearer"
 
-	InventoryFile  = "/run/pagewire/inventory.json"
-	BlobStatusFile = "/run/pagewire/blobs.json"
-	AgentTokenFile = "/var/run/pagewire/token" //nolint:gosec // a file path, not a credential
-	DBusAddress    = "unix:path=/run/dbus/system_bus_socket"
+	DBusAddress = "unix:path=/run/dbus/system_bus_socket"
 
 	ServiceIPP   = "_ipp._tcp"
 	ServiceUScan = "_uscan._tcp"
-
-	// AgentWorkloadArg is the agent flag that names its workload (Spec.Node).
-	AgentWorkloadArg = "--workload"
 
 	// AgentWait is the agent long-poll hold; must stay below the internal
 	// listener's 30 s WriteTimeout.
 	AgentWait = 20 * time.Second
 )
+
+// Drain and activity constants.
+const (
+	DrainContainer = "container"      // Drain.Scope: the whole device container
+	ActivityJob    = "job"            // an IPP job not yet completed
+	ActivityUpload = "upload"         // a panel print upload in flight (Submit not returned)
+	ActivityScan   = "scan"           // a panel scan, a SANE session open on an AirSane scanner, or an eSCL scanner reporting Processing
+	DrainDeadline  = 30 * time.Minute // the one failsafe of a drain
+)
+
+// Ports are the device container's listen ports; zero fields mean the catalog defaults.
+type Ports struct {
+	IPP       int `json:"ipp"` // first printer-application port (catalog PAPPL order)
+	IPPUSBMin int `json:"ippUsbMin"`
+	IPPUSBMax int `json:"ippUsbMax"`
+	ESCL      int `json:"escl"` // AirSane
+}
+
+// Activity is one piece of work a restart waits for.
+type Activity struct {
+	Kind    string `json:"kind"`    // ActivityJob | ActivityUpload | ActivityScan
+	ID      string `json:"id"`      // printer or scanner config id; "" when only Service is known
+	Service string `json:"service"` // DNS-SD instance name, for work found by polling an ipp-usb or AirSane instance; else ""
+	Job     int    `json:"job"`     // IPP job id for ActivityJob, else 0
+}
+
+// Drain is a restart the device container holds back until its scope is idle.
+type Drain struct {
+	Scope      string     `json:"scope"`  // DrainContainer, or a service name (printer-app-ps, airsane, ipp-usb, sim-printer-0)
+	Reason     string     `json:"reason"` // e.g. "USB device 04f9:0042 needs a container restart"
+	Since      time.Time  `json:"since"`
+	Deadline   time.Time  `json:"deadline"`   // Since + DrainDeadline
+	Held       []string   `json:"held"`       // printer ids whose new jobs PAPPL holds until the restart
+	Refused    []string   `json:"refused"`    // printer ids the panel refuses new uploads for (not PAPPL)
+	Scanners   []string   `json:"scanners"`   // scanner ids the panel refuses new scans for
+	Waiting    []Activity `json:"waiting"`    // sorted by kind, id, service, job
+	Unfollowed []string   `json:"unfollowed"` // human text for work in scope whose state cannot be read
+}
 
 // BrowseTypes are the DNS-SD service types the controller always asks for.
 var BrowseTypes = []string{ServiceIPP, ServiceUScan}
@@ -42,12 +74,12 @@ const (
 	QueueError   = "error"
 )
 
-// BlobRef names a blob the device pod needs.
+// BlobRef names a blob the device container needs.
 type BlobRef struct {
 	ID      string `json:"id"`
 	Version string `json:"version"`
 	// Optional is true when the blob's EULA is in the decision's OptionalEULAs;
-	// rendered as --optional <id>.
+	// a failed optional blob blocks no service.
 	Optional bool `json:"optional"`
 }
 
@@ -151,7 +183,7 @@ type AgentReport struct {
 	// DesiredVersion is the DesiredState.Version the agent holds.
 	DesiredVersion string `json:"desiredVersion"`
 
-	Workload    string    `json:"workload"`    // the agent's --workload (Spec.Node)
+	Workload    string    `json:"workload"`    // the agent's PAGEWIRE_DEVICE_NAME (Spec.Node)
 	AppliedHash string    `json:"appliedHash"` // DesiredState.Hash the agent last received
 	Inventory   Inventory `json:"inventory"`   // the static probe result
 	// Attached is the sysfs device list read for this report (DeviceID
@@ -162,8 +194,16 @@ type AgentReport struct {
 	ProbeNodes []string       `json:"probeNodes"`
 	Services   []DNSSDService `json:"services"`
 	Queues     []QueueResult  `json:"queues"` // one per DesiredState.Queues entry, in order
-	Blobs      []BlobStatus   `json:"blobs"`  // in k8s read from --blob-status
+	Blobs      []BlobStatus   `json:"blobs"`  // the agent's blob store
 	EULAs      []EULAText     `json:"eulas"`  // one per DesiredState.StageEULAs ref
+
+	Phase            string   `json:"phase"` // PhasePending | PhaseRunning | PhaseFailed; "" from sim
+	Message          string   `json:"message"`
+	AdvertiseAddress string   `json:"advertiseAddress"` // IP literal, "" unknown
+	ReachAddress     string   `json:"reachAddress"`     // "" = the panel fills it from the connection
+	Ports            Ports    `json:"ports"`
+	USBDenied        []string `json:"usbDenied"` // USBDevice.Node form
+	Drains           []Drain  `json:"drains"`    // pending restarts, sorted by scope
 }
 
 // DesiredState is the 200 response to an AgentReport (401 bad token, 400 malformed).
@@ -175,12 +215,23 @@ type DesiredState struct {
 	Version string `json:"version"`
 	// Queues are built from the current config on every report: one per PAPPL
 	// printer of the workload's spec. The agent reconciles them when they
-	// change, so queue changes need no pod roll.
+	// change, so queue changes restart nothing.
 	Queues []QueueSpec `json:"queues"`
 	Browse []string    `json:"browse"` // service types to browse; the controller always sends BrowseTypes
 	// StageEULAs are the EULAs whose text the agent stages and reports, sorted
 	// by id so an unchanged list compares equal. TextSHA256 is always "".
 	StageEULAs []EULARef `json:"stageEulas"`
+	Spec       *Spec     `json:"spec"` // nil when the workload has none; DesiredStateVersion ignores it (Hash covers it)
+	// Activity is the panel's uploads and scans on this workload's devices, sorted.
+	Activity []Activity `json:"activity"`
+	Recheck  uint64     `json:"recheck"` // bumped by Detect
+}
+
+// SansActivity returns a copy of ds with Activity nil, so an activity-only
+// change compares equal.
+func (ds DesiredState) SansActivity() DesiredState {
+	ds.Activity = nil
+	return ds
 }
 
 // ReportFunc is the controller's agent-report handler, which the sim backend
@@ -188,10 +239,12 @@ type DesiredState struct {
 type ReportFunc func(ctx context.Context, r AgentReport) (DesiredState, error)
 
 // DesiredStateVersion returns the hex sha256 of the JSON of ds with Version
-// cleared and every nil slice, nested ones included, replaced by an empty
-// one, so nil and [] version alike (as SpecHash does).
+// and Spec cleared (Hash covers Spec) and every nil slice, nested ones
+// included, replaced by an empty one, so nil and [] version alike (as SpecHash
+// does).
 func DesiredStateVersion(ds DesiredState) string {
 	ds.Version = ""
+	ds.Spec = nil
 	ds.Queues = slices.Clone(ds.Queues) // copy before normalising the nested lists
 	if ds.Queues == nil {
 		ds.Queues = []QueueSpec{}
@@ -209,6 +262,9 @@ func DesiredStateVersion(ds DesiredState) string {
 	}
 	if ds.StageEULAs == nil {
 		ds.StageEULAs = []EULARef{}
+	}
+	if ds.Activity == nil {
+		ds.Activity = []Activity{}
 	}
 	b, err := json.Marshal(ds)
 	if err != nil {

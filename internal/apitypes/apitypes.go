@@ -61,7 +61,7 @@ type ConfigEvent struct {
 // Setup is the body of GET /setup (wizard data).
 type Setup struct {
 	Required              bool             `json:"required"` // true only while the config file is missing
-	Backend               string           `json:"backend" jsonschema:"enum=k8s,enum=docker,enum=sim"`
+	Backend               string           `json:"backend" jsonschema:"enum=devices,enum=sim"`
 	USBResourceConfigured bool             `json:"usbResourceConfigured"`
 	Devices               []DetectedDevice `json:"devices"`
 	EULAs                 []SetupEULA      `json:"eulas"`
@@ -153,6 +153,32 @@ type StatusWorkload struct {
 	Message    string              `json:"message"`
 	Advertised []AdvertisedService `json:"advertised"`
 	Blobs      []device.BlobStatus `json:"blobs"`
+	// Restarts are the restarts the workload's device container holds back
+	// until the work in their scope ends, sorted by scope.
+	Restarts []StatusRestart `json:"restarts"`
+}
+
+// StatusRestart is one pending restart of a device container or one of its
+// services: it runs once Waiting is empty, or at Deadline at the latest.
+type StatusRestart struct {
+	Scope    string              `json:"scope"` // "container", or a service name such as printer-app-ps
+	Reason   string              `json:"reason"`
+	Since    time.Time           `json:"since"`
+	Deadline time.Time           `json:"deadline"`
+	Held     []string            `json:"held"`     // printer ids whose new jobs wait until the restart
+	Refused  []string            `json:"refused"`  // printer ids that refuse new uploads until the restart
+	Scanners []string            `json:"scanners"` // scanner ids that refuse new scans until the restart
+	Waiting  []StatusRestartWait `json:"waiting"`
+	// Unfollowed is human text for work in scope whose state cannot be read.
+	Unfollowed []string `json:"unfollowed"`
+}
+
+// StatusRestartWait is one piece of work a restart waits for.
+type StatusRestartWait struct {
+	Kind string `json:"kind" jsonschema:"enum=job,enum=upload,enum=scan"`
+	ID   string `json:"id"`   // printer or scanner id; "" when only its DNS-SD instance is known
+	Name string `json:"name"` // the entry's name, else the id, else the DNS-SD instance name
+	Job  int    `json:"job"`  // IPP job id for kind job, else 0
 }
 
 // AdvertisedService is one DNS-SD instance a device workload advertises.
@@ -308,7 +334,7 @@ type Scan struct {
 // Problem is an RFC 9457 application/problem+json body. A 415 lists the
 // accepted formats in Detail.
 type Problem struct {
-	Type   string              `json:"type"` // short problem type, e.g. storage-error, config-missing, multipart-order
+	Type   string              `json:"type"` // short problem type, e.g. storage-error, config-missing, multipart-order, device-restarting
 	Title  string              `json:"title"`
 	Status int                 `json:"status"`
 	Detail string              `json:"detail"`

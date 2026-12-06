@@ -654,16 +654,6 @@ func TestEndToEnd(t *testing.T) {
 	})
 }
 
-func TestServeBadOverrides(t *testing.T) {
-	t.Setenv("PAGEWIRE_IMAGE_OVERRIDES", "device=x,bogus=y")
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	err := serve(ctx, []string{"--backend=sim", "--listen=127.0.0.1:0", "--internal-listen=127.0.0.1:0", "--data-dir=" + t.TempDir()}, nil)
-	if err == nil || !strings.Contains(err.Error(), "PAGEWIRE_IMAGE_OVERRIDES") {
-		t.Fatalf("serve with malformed overrides: %v", err)
-	}
-}
-
 func TestServeListenError(t *testing.T) {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -714,69 +704,78 @@ func TestRunDispatch(t *testing.T) {
 	if code := run(t.Context(), []string{"nope"}, &out, &errOut); code != 2 {
 		t.Fatalf("unknown command: exit %d", code)
 	}
-	if code := run(t.Context(), []string{"agent", "fetch", "--blob", "x@1"}, &out, &errOut); code != 1 {
-		t.Fatalf("agent fetch without --dir: exit %d", code)
+	if code := run(t.Context(), []string{"agent", "fetch"}, &out, &errOut); code != 1 {
+		t.Fatalf("agent fetch (removed): exit %d", code)
 	}
-	dir := t.TempDir()
-	err := agentCmd(t.Context(), []string{"agent", "fetch", "--dir", dir, "--status-out", filepath.Join(dir, "s.json"), "--accept", "hplip-plugin@3.24.4"}[1:])
-	if err == nil || !strings.Contains(err.Error(), "<id>@<version>@<sha256") {
-		t.Fatalf("agent fetch with a two-part --accept: %v", err)
+	for _, v := range append(slices.Clone(settingVars), runVars...) {
+		t.Setenv(v.name, "")
 	}
-	if err := agentCmd(t.Context(), []string{"run", "--blob-dir", dir}); err == nil || !strings.Contains(err.Error(), "--control-plane-url") {
-		t.Fatalf("agent run --blob-dir: %v, want the missing --control-plane-url error", err)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"prepare", "--ipp-port", "0"}, "PAGEWIRE_IPP_PORT"},
+		{[]string{"prepare", "--mdns", "maybe"}, "PAGEWIRE_MDNS"},
+		{[]string{"prepare", "--log-level", "loud"}, "PAGEWIRE_LOG_LEVEL"},
+		{[]string{"prepare", "extra"}, "takes no arguments"},
+		{[]string{"run", "--escl-port", "8001"}, "PAGEWIRE_ESCL_PORT"},
+		{[]string{"run", "--advertise-address", "printer.lan"}, "PAGEWIRE_ADVERTISE_ADDRESS"},
+		{[]string{"run"}, "PAGEWIRE_PANEL_URL"},
+		{[]string{"run", "--panel-url", "http://pagewire:8081"}, "exactly one of PAGEWIRE_AGENT_TOKEN and PAGEWIRE_AGENT_TOKEN_FILE"},
+		{[]string{"run", "--panel-url", "http://pagewire:8081", "--agent-token", "t", "--agent-token-file", "f"}, "exactly one"},
+		{[]string{"run", "--panel-url", "http://pagewire:8081", "--agent-token", "t", "--device-name", "bad_name"}, "PAGEWIRE_DEVICE_NAME"},
+		{[]string{
+			"run", "--panel-url", "http://pagewire:8081", "--agent-token", "t", "--device-name", "dev",
+			"--sys-root", t.TempDir(), "--dev-root", t.TempDir(), "--driver-lock", filepath.Join(t.TempDir(), "missing.lock"),
+		}, "missing.lock"},
+	} {
+		if err := agentCmd(t.Context(), tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("agent %q: %v, want an error naming %s", tc.args, err, tc.want)
+		}
+	}
+	// The environment is each flag's default.
+	t.Setenv("PAGEWIRE_ESCL_PORT", "70000")
+	if err := agentCmd(t.Context(), []string{"prepare"}); err == nil || !strings.Contains(err.Error(), "PAGEWIRE_ESCL_PORT") {
+		t.Errorf("agent prepare with PAGEWIRE_ESCL_PORT=70000: %v", err)
 	}
 }
 
 func TestAllowedHostsFor(t *testing.T) {
-	simDefault := []string{"localhost", "127.0.0.1", "[::1]"}
+	loopback := []string{"localhost", "127.0.0.1", "[::1]"}
 	for _, tc := range []struct {
-		backend, value, hostIP string
-		want                   []string
+		value string
+		want  []string
 	}{
-		{controller.BackendSim, "", "", simDefault},
-		{controller.BackendSim, " , ", "", simDefault},
-		{controller.BackendSim, "*", "", nil},
-		{controller.BackendK8s, "", "", nil},
-		{controller.BackendK8s, "*", "", nil},
-		{controller.BackendK8s, "print.example.org, 192.0.2.10 ,", "", []string{"print.example.org", "192.0.2.10"}},
-		{controller.BackendSim, "printer.lan", "", []string{"printer.lan"}},
-		{controller.BackendDocker, "", "192.0.2.7", append(slices.Clone(simDefault), "192.0.2.7")},
-		{controller.BackendDocker, "", "127.0.0.1", simDefault},
-		{controller.BackendDocker, "", "fd00::5", append(slices.Clone(simDefault), "fd00::5")},
-		{controller.BackendDocker, "printer.lan", "192.0.2.7", []string{"printer.lan"}},
-		{controller.BackendDocker, "*", "192.0.2.7", nil},
+		{"", loopback},
+		{" , ", loopback},
+		{"*", nil},
+		{"printer.lan", []string{"printer.lan"}},
+		{"print.example.org, 192.0.2.10 ,", []string{"print.example.org", "192.0.2.10"}},
 	} {
-		if got := allowedHostsFor(tc.backend, tc.value, tc.hostIP); !slices.Equal(got, tc.want) {
-			t.Errorf("allowedHostsFor(%s, %q, %q) = %q, want %q", tc.backend, tc.value, tc.hostIP, got, tc.want)
+		if got := allowedHostsFor(tc.value); !slices.Equal(got, tc.want) {
+			t.Errorf("allowedHostsFor(%q) = %q, want %q", tc.value, got, tc.want)
 		}
 	}
 }
 
 func TestDefaultBackend(t *testing.T) {
 	dir := t.TempDir()
-	sock := filepath.Join(dir, "docker.sock")
 	marker := filepath.Join(dir, ".dockerenv")
 	missing := filepath.Join(dir, "missing")
-	_ = os.WriteFile(sock, nil, 0o600)
 	_ = os.WriteFile(marker, nil, 0o600)
 	for _, tc := range []struct {
-		name, k8sHost, dockerHost, socket, marker, want string
+		name, k8sHost, marker, want string
 	}{
-		{name: "kubernetes", k8sHost: "10.0.0.1", dockerHost: "unix:///x.sock", socket: sock, marker: marker, want: controller.BackendK8s},
-		{name: "DOCKER_HOST outside a container", dockerHost: "tcp://127.0.0.1:2375", socket: missing, marker: missing, want: controller.BackendSim},
-		{name: "DOCKER_HOST in a container", dockerHost: "tcp://127.0.0.1:2375", socket: missing, marker: marker, want: controller.BackendDocker},
-		{name: "container with socket", socket: sock, marker: marker, want: controller.BackendDocker},
-		{name: "socket without container", socket: sock, marker: missing, want: controller.BackendSim},
-		{name: "container without socket", socket: missing, marker: marker, want: controller.BackendSim},
-		{name: "nothing", socket: missing, marker: missing, want: controller.BackendSim},
+		{name: "kubernetes", k8sHost: "10.0.0.1", marker: missing, want: controller.BackendDevices},
+		{name: "container", marker: marker, want: controller.BackendDevices},
+		{name: "host", marker: missing, want: controller.BackendSim},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KUBERNETES_SERVICE_HOST", tc.k8sHost)
-			t.Setenv("DOCKER_HOST", tc.dockerHost)
 			t.Setenv("PAGEWIRE_BACKEND", "")
-			oldSock, oldMarkers := dockerSocket, containerMarkers
-			t.Cleanup(func() { dockerSocket, containerMarkers = oldSock, oldMarkers })
-			dockerSocket, containerMarkers = tc.socket, []string{missing, tc.marker}
+			old := containerMarkers
+			t.Cleanup(func() { containerMarkers = old })
+			containerMarkers = []string{missing, tc.marker}
 			if got := defaultBackend(); got != tc.want {
 				t.Fatalf("defaultBackend() = %q, want %q", got, tc.want)
 			}
@@ -789,93 +788,144 @@ func TestDefaultBackend(t *testing.T) {
 }
 
 func TestBackendFlagValues(t *testing.T) {
-	f, err := parseServeFlags([]string{"--backend=docker"})
-	if err != nil || f.backend != controller.BackendDocker || f.dockerContainer != "pagewire" {
-		t.Fatalf("--backend=docker: backend %q container %q err %v", f.backend, f.dockerContainer, err)
+	if f, err := parseServeFlags([]string{"--backend=devices"}); err != nil || f.backend != controller.BackendDevices {
+		t.Fatalf("--backend=devices: backend %q err %v", f.backend, err)
 	}
-	if _, err := parseServeFlags([]string{"--backend=bogus"}); err == nil || !strings.Contains(err.Error(), "k8s, docker or sim") {
-		t.Fatalf("--backend=bogus: %v", err)
-	}
-}
-
-func TestDockerAgentURL(t *testing.T) {
-	for _, tc := range []struct{ explicit, listen, want string }{
-		{"", "127.0.0.1:8081", "http://127.0.0.1:8081"},
-		{"", ":8081", "http://127.0.0.1:8081"},
-		{"", "0.0.0.0:8081", "http://127.0.0.1:8081"},
-		{"", "[::]:8081", "http://127.0.0.1:8081"},
-		{"", "192.168.1.5:8081", "http://192.168.1.5:8081"},
-		{"", "[fd00::5]:8081", "http://[fd00::5]:8081"},
-		{"http://cp.lan:9000", "bogus", "http://cp.lan:9000"},
-	} {
-		if got, err := dockerAgentURL(tc.explicit, tc.listen); err != nil || got != tc.want {
-			t.Errorf("dockerAgentURL(%q, %q) = %q, %v; want %q", tc.explicit, tc.listen, got, err, tc.want)
-		}
-	}
-	for _, bad := range []string{"bogus", "127.0.0.1", "host:"} {
-		if got, err := dockerAgentURL("", bad); err == nil {
-			t.Errorf("dockerAgentURL(%q) = %q, want an error", bad, got)
+	for _, bad := range []string{"bogus", "k8s", "docker"} {
+		if _, err := parseServeFlags([]string{"--backend=" + bad}); err == nil || !strings.Contains(err.Error(), "devices or sim") {
+			t.Fatalf("--backend=%s: %v", bad, err)
 		}
 	}
 }
 
-// The Engine client connects lazily: serve starts on an unreachable socket,
-// and the failure shows only in the status.
-func TestServeDockerUnreachable(t *testing.T) {
-	t.Setenv("PAGEWIRE_HOST_IP", "")
+// startDevices runs serve with the devices backend and returns its public and
+// internal addresses; serve stops at the end of the test.
+func startDevices(t *testing.T) (pub, internal net.Addr) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
 	dir := t.TempDir()
-	got := make(chan net.Addr, 1)
+	type addrs struct{ public, internal net.Addr }
+	got := make(chan addrs, 1)
 	done := make(chan error, 1)
 	go func() {
 		done <- serve(ctx, []string{
-			"--backend=docker", "--docker-host=unix:///nonexistent.sock",
-			"--listen=127.0.0.1:0", "--internal-listen=127.0.0.1:0", "--host-ip=192.0.2.7",
+			"--backend=devices", "--listen=127.0.0.1:0", "--internal-listen=127.0.0.1:0",
 			"--data-dir=" + dir, "--config=" + filepath.Join(dir, "pagewire.yaml"),
-		},
-			func(p, i net.Addr) {
-				if i == nil {
-					t.Error("docker serve opened no internal listener")
-				}
-				got <- p
-			})
+		}, func(p, i net.Addr) { got <- addrs{p, i} })
 	}()
-	var pub net.Addr
+	var a addrs
 	select {
-	case pub = <-got:
+	case a = <-got:
 	case err := <-done:
+		cancel()
 		t.Fatalf("serve exited: %v", err)
 	case <-ctx.Done():
 		t.Fatal("serve did not start")
 	}
-	get := func(path, host string) int {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+pub.String()+path, nil)
-		req.Host = host
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Error("serve did not stop within 20 s")
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode
+	})
+	if a.internal == nil {
+		t.Fatal("devices serve opened no internal listener")
 	}
-	if code := get("/healthz", pub.String()); code != http.StatusOK {
-		t.Errorf("/healthz: %d", code)
+	return a.public, a.internal
+}
+
+func devicesStatus(t *testing.T, pub net.Addr) apitypes.Status {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+pub.String()+"/api/v1/status", nil)
+	req.Host = "localhost"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code := get("/api/v1/status", "192.0.2.7:8080"); code != http.StatusOK {
-		t.Errorf("status via the host IP: %d, want 200", code)
+	defer func() { _ = resp.Body.Close() }()
+	var st apitypes.Status
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
 	}
-	if code := get("/api/v1/status", "evil.example"); code != http.StatusMisdirectedRequest {
-		t.Errorf("status via evil.example: %d, want 421", code)
+	return st
+}
+
+func postReport(t *testing.T, internal net.Addr, token, body string) int {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+internal.String()+device.AgentReportPath, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("serve: %v", err)
-		}
-	case <-time.After(20 * time.Second):
-		t.Error("serve did not stop within 20 s")
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestServeDevicesWithoutToken(t *testing.T) {
+	t.Setenv("PAGEWIRE_AGENT_TOKEN", "short")
+	t.Setenv("PAGEWIRE_AGENT_TOKEN_FILE", "")
+	pub, internal := startDevices(t)
+	st := devicesStatus(t, pub)
+	if !slices.ContainsFunc(st.Reconcile, func(r apitypes.ReconcileItem) bool {
+		return r.Item == "agent-token" && !r.OK && strings.Contains(r.Message, "PAGEWIRE_AGENT_TOKEN_FILE")
+	}) {
+		t.Fatalf("no failed agent-token item: %+v", st.Reconcile)
+	}
+	if code := postReport(t, internal, "short", `{"workload":"dev1"}`); code != http.StatusUnauthorized {
+		t.Fatalf("report with a short token: %d, want 401", code)
+	}
+}
+
+func TestServeDevicesReport(t *testing.T) {
+	token := strings.Repeat("t", 32)
+	t.Setenv("PAGEWIRE_AGENT_TOKEN", token)
+	t.Setenv("PAGEWIRE_AGENT_TOKEN_FILE", "")
+	pub, internal := startDevices(t)
+	if code := postReport(t, internal, token, `{"podUid":"u1","workload":"dev1","phase":"Running"}`); code != http.StatusOK {
+		t.Fatalf("report: %d, want 200", code)
+	}
+	st := devicesStatus(t, pub)
+	if slices.ContainsFunc(st.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "agent-token" }) {
+		t.Fatalf("agent-token item with a valid token: %+v", st.Reconcile)
+	}
+	if code := postReport(t, internal, strings.Repeat("x", 32), `{"workload":"dev1"}`); code != http.StatusUnauthorized {
+		t.Fatalf("report with a wrong token: %d, want 401", code)
+	}
+}
+
+func TestServeFlagsAgentToken(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "token")
+	_ = os.WriteFile(file, []byte("from-file\n"), 0o600)
+	for _, tc := range []struct {
+		name, env, file, want, err string
+	}{
+		{name: "none"},
+		{name: "env", env: "from-env", want: "from-env"},
+		{name: "file", file: file, want: "from-file"},
+		{name: "both", env: "x", file: file, err: "not both"},
+		{name: "missing file", file: filepath.Join(dir, "nope"), err: "nope"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PAGEWIRE_AGENT_TOKEN", tc.env)
+			t.Setenv("PAGEWIRE_AGENT_TOKEN_FILE", tc.file)
+			f, err := parseServeFlags([]string{"--backend=devices"})
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("err %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil || f.agentToken != tc.want {
+				t.Fatalf("token %q err %v, want %q", f.agentToken, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -919,9 +969,14 @@ func TestServeUsage(t *testing.T) {
 	var b bytes.Buffer
 	serveFlagSet(&serveFlags{}, &b).Usage()
 	usage := b.String()
-	for _, want := range []string{"--allowed-hosts", "--docker-host", "--docker-container", "--host-ip", "--proxy-secret-header", "--proxy-secret-file", "PAGEWIRE_PROXY_SECRET", "PAGEWIRE_IMAGE_OVERRIDES"} {
+	for _, want := range []string{"--allowed-hosts", "--agent-token-file", "--proxy-secret-header", "--proxy-secret-file", "PAGEWIRE_PROXY_SECRET", "PAGEWIRE_AGENT_TOKEN"} {
 		if !strings.Contains(usage, want) {
 			t.Errorf("serve usage lacks %s:\n%s", want, usage)
+		}
+	}
+	for _, gone := range []string{"--k8s-", "--docker-", "--host-ip", "--usb-resource", "--image-", "--agent-url", "--blob-pvc", "PAGEWIRE_IMAGE_OVERRIDES"} {
+		if strings.Contains(usage, gone) {
+			t.Errorf("serve usage still names %s:\n%s", gone, usage)
 		}
 	}
 	if strings.Contains(usage, `(default "")`) || strings.Contains(usage, "ui-dir") || strings.Contains(usage, "sim-scan-delay") {

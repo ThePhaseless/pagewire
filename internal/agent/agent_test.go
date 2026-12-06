@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,8 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,14 +22,11 @@ import (
 	"time"
 
 	"github.com/OpenPrinting/goipp"
-	"github.com/ProtonMail/go-crypto/openpgp"
 
-	"github.com/ThePhaseless/pagewire/internal/blobs"
-	"github.com/ThePhaseless/pagewire/internal/blobs/blobtest"
 	"github.com/ThePhaseless/pagewire/internal/catalog"
-	"github.com/ThePhaseless/pagewire/internal/config"
 	"github.com/ThePhaseless/pagewire/internal/device"
 	"github.com/ThePhaseless/pagewire/internal/pappl/papplfake"
+	"github.com/ThePhaseless/pagewire/internal/usb"
 )
 
 const hpID = "MFG:HP;MDL:LaserJet 1020;CMD:PJL,PCL;CLS:PRINTER;"
@@ -66,32 +64,12 @@ func sysfs(t *testing.T) (root, printer string) {
 
 func TestProbe(t *testing.T) {
 	root, _ := sysfs(t)
-	inv := Probe(root, t.TempDir(), nil) // no device node: the device ID read fails, non-fatally
+	inv := Probe(root, t.TempDir()) // no device node: the device ID read fails, non-fatally
 	if len(inv.Devices) != 2 || inv.Devices[1].VendorID != "03f0" || inv.Devices[1].DeviceID != "" {
 		t.Fatalf("inventory = %+v, want keyboard and printer with an empty device ID", inv.Devices)
 	}
-	if got := Probe(root, t.TempDir(), &config.USB{VendorID: "ffff", ProductID: "0001"}); len(got.Devices) != 2 {
-		t.Errorf("a selector must not drop devices from the inventory: %+v", got.Devices)
-	}
-	if got := Probe(filepath.Join(root, "nope"), t.TempDir(), nil); got.Devices == nil || len(got.Devices) != 0 {
+	if got := Probe(filepath.Join(root, "nope"), t.TempDir()); got.Devices == nil || len(got.Devices) != 0 {
 		t.Errorf("no USB bus: devices = %#v, want empty non-nil", got.Devices)
-	}
-
-	out := filepath.Join(t.TempDir(), "inventory.json")
-	if err := WriteJSON(out, ProbeFile{Inventory: inv, Nodes: []string{"001/005"}}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(out) //nolint:gosec // test temp dir
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{`"vendorId":"03f0"`, `"deviceId":""`, `"productId"`, `"nodes":["001/005"]`} {
-		if !strings.Contains(string(raw), key) {
-			t.Errorf("probe JSON lacks %s: %s", key, raw)
-		}
-	}
-	if fi, _ := os.Stat(out); fi.Mode().Perm() != 0o644 {
-		t.Errorf("mode = %v, want 0644", fi.Mode().Perm())
 	}
 }
 
@@ -119,202 +97,6 @@ func TestProbeNodes(t *testing.T) {
 	if got := ProbeNodes(empty); got == nil || len(got) != 0 {
 		t.Errorf("empty bus/usb: ProbeNodes = %#v, want empty non-nil", got)
 	}
-}
-
-// --- fetch ---
-
-type fetchEnv struct {
-	cfg     FetchConfig
-	version string
-}
-
-// licenseSHA is the text sha256 of the synthetic archive's licence.
-var licenseSHA = blobs.TextSHA256([]byte(blobtest.License))
-
-// accept is the --accept value for the catalog EULA the env's blobs use.
-func (e fetchEnv) accept() string { return "hplip-plugin@" + e.version + "@" + licenseSHA }
-
-// newFetchEnv serves two synthetic blobs that both use the catalog's HPLIP EULA
-// and format: "good" verifies and installs, "bad" 404s at the vendor.
-func newFetchEnv(t *testing.T) fetchEnv {
-	t.Helper()
-	base, ok := catalog.Default().Blob("hplip-plugin")
-	if !ok {
-		t.Fatal("catalog has no hplip-plugin blob")
-	}
-	eula, _ := catalog.EULA(base.EULA)
-	key := blobtest.NewKey()
-	archive := blobtest.Archive(runtime.GOARCH)
-	files := map[string][]byte{
-		"https://vendor.invalid/good.run":     archive,
-		"https://vendor.invalid/good.run.asc": blobtest.Sign(key, archive),
-	}
-	mk := func(id string) catalog.Blob {
-		b := base
-		b.ID, b.Enabled = id, true
-		b.URL = "https://vendor.invalid/" + id + ".run"
-		b.Verify = catalog.Verify{PGPSignatureURL: b.URL + ".asc", PGPKey: "keys/test.asc"}
-		return b
-	}
-	known := map[string]catalog.Blob{"good": mk("good"), "bad": mk("bad")}
-	dir := t.TempDir()
-	return fetchEnv{version: eula.Version, cfg: FetchConfig{
-		Dir:       filepath.Join(dir, "blobs"),
-		StatusOut: filepath.Join(dir, "blobs.json"),
-		Client:    &http.Client{Transport: blobtest.Transport(files)},
-		blob:      func(id string) (catalog.Blob, bool) { b, ok := known[id]; return b, ok },
-		key:       func(string) (openpgp.EntityList, error) { return openpgp.EntityList{key}, nil },
-	}}
-}
-
-func readStatuses(t *testing.T, path string) map[string]device.BlobStatus {
-	t.Helper()
-	raw, err := os.ReadFile(path) //nolint:gosec // test temp dir
-	if err != nil {
-		t.Fatal(err)
-	}
-	var list []device.BlobStatus
-	if err := json.Unmarshal(raw, &list); err != nil {
-		t.Fatalf("status file %s: %v", raw, err)
-	}
-	out := map[string]device.BlobStatus{}
-	for _, s := range list {
-		out[s.ID] = s
-	}
-	return out
-}
-
-func TestFetch(t *testing.T) {
-	t.Run("optional blob fails: exit 0, every status written", func(t *testing.T) {
-		e := newFetchEnv(t)
-		e.cfg.Blobs = []string{"good@" + e.version, "bad@" + e.version}
-		e.cfg.Accept = []string{e.accept()}
-		e.cfg.Optional = []string{"bad"}
-		if err := Fetch(context.Background(), e.cfg); err != nil {
-			t.Fatalf("Fetch = %v, want nil", err)
-		}
-		st := readStatuses(t, e.cfg.StatusOut)
-		if st["good"].State != device.BlobInstalled || st["bad"].State != device.BlobFailed || len(st) != 2 {
-			t.Errorf("statuses = %+v, want good installed and bad failed", st)
-		}
-		if fi, _ := os.Stat(e.cfg.StatusOut); fi.Mode().Perm() != 0o644 {
-			t.Errorf("status file mode = %v, want 0644", fi.Mode().Perm())
-		}
-	})
-	t.Run("required blob fails: exit 1, every status written", func(t *testing.T) {
-		e := newFetchEnv(t)
-		e.cfg.Blobs = []string{"good@" + e.version, "bad@" + e.version}
-		e.cfg.Accept = []string{e.accept()}
-		if err := Fetch(context.Background(), e.cfg); err == nil || !strings.Contains(err.Error(), "bad") {
-			t.Fatalf("Fetch = %v, want an error naming bad", err)
-		}
-		st := readStatuses(t, e.cfg.StatusOut)
-		if st["good"].State != device.BlobInstalled || st["bad"].State != device.BlobFailed {
-			t.Errorf("statuses = %+v, want good installed and bad failed", st)
-		}
-	})
-	t.Run("not accepted is missing, not a failure", func(t *testing.T) {
-		e := newFetchEnv(t)
-		e.cfg.Blobs = []string{"good@" + e.version}
-		e.cfg.Accept = []string{"hplip-plugin@0.0.1@" + licenseSHA}
-		if err := Fetch(context.Background(), e.cfg); err != nil {
-			t.Fatalf("Fetch = %v", err)
-		}
-		if st := readStatuses(t, e.cfg.StatusOut); st["good"].State != device.BlobMissing {
-			t.Errorf("statuses = %+v, want missing", st)
-		}
-	})
-	t.Run("unknown blob fails", func(t *testing.T) {
-		e := newFetchEnv(t)
-		e.cfg.Blobs = []string{"nope@1"}
-		if err := Fetch(context.Background(), e.cfg); err == nil {
-			t.Fatal("Fetch = nil, want an error")
-		}
-		if st := readStatuses(t, e.cfg.StatusOut); st["nope"].State != device.BlobFailed {
-			t.Errorf("statuses = %+v, want failed", st)
-		}
-	})
-	t.Run("no blobs writes an empty list", func(t *testing.T) {
-		e := newFetchEnv(t)
-		if err := Fetch(context.Background(), e.cfg); err != nil {
-			t.Fatal(err)
-		}
-		if raw, _ := os.ReadFile(e.cfg.StatusOut); strings.TrimSpace(string(raw)) != "[]" {
-			t.Errorf("status file = %q, want []", raw)
-		}
-	})
-	t.Run("bad flags", func(t *testing.T) {
-		for _, cfg := range []FetchConfig{
-			{Blobs: []string{"no-version"}},
-			{Accept: []string{"@1"}},
-			{Accept: []string{"hplip-plugin@3.24.4"}},
-			{Accept: []string{"hplip-plugin@3.24.4@" + strings.ToUpper(licenseSHA)}},
-			{Accept: []string{"hplip-plugin@3.24.4@abc"}},
-			{Accept: []string{"hplip-plugin@3.24.4@" + licenseSHA + "@x"}},
-			{Blobs: []string{"good@1"}, Optional: []string{"other"}},
-		} {
-			e := newFetchEnv(t)
-			cfg.StatusOut, cfg.blob, cfg.key = e.cfg.StatusOut, e.cfg.blob, e.cfg.key
-			if err := Fetch(context.Background(), cfg); err == nil {
-				t.Errorf("Fetch(%+v) = nil, want an error", cfg)
-			}
-		}
-	})
-	t.Run("real catalog: key from catalog.BlobKey, not accepted is missing, no request", func(t *testing.T) {
-		dir := t.TempDir()
-		cfg := FetchConfig{
-			Dir: filepath.Join(dir, "blobs"), StatusOut: filepath.Join(dir, "blobs.json"),
-			Blobs:  []string{"hplip-plugin@" + newFetchEnv(t).version},
-			Client: &http.Client{Transport: failTransport(t)},
-		}
-		if err := Fetch(context.Background(), cfg); err != nil {
-			t.Fatalf("Fetch = %v", err)
-		}
-		st := readStatuses(t, cfg.StatusOut)["hplip-plugin"]
-		if b, _ := catalog.Default().Blob("hplip-plugin"); b.Enabled && st.State != device.BlobMissing {
-			t.Errorf("status = %+v, want missing", st)
-		} else if !b.Enabled && st.State != device.BlobDisabled {
-			t.Errorf("status = %+v, want disabled", st)
-		}
-	})
-	t.Run("disabled required blob: no key lookup, no request, exit 0", func(t *testing.T) {
-		e := newFetchEnv(t)
-		b, _ := e.cfg.blob("good")
-		b.Enabled, b.DisabledMessage = false, "HP plug-in not yet supported"
-		e.cfg.blob = func(string) (catalog.Blob, bool) { return b, true }
-		e.cfg.key = func(string) (openpgp.EntityList, error) {
-			t.Error("BlobKey called for a disabled blob")
-			return nil, nil
-		}
-		e.cfg.Client = &http.Client{Transport: failTransport(t)}
-		e.cfg.Blobs = []string{"good@" + e.version}
-		e.cfg.Accept = []string{e.accept()}
-		if err := Fetch(context.Background(), e.cfg); err != nil {
-			t.Fatalf("Fetch = %v", err)
-		}
-		if st := readStatuses(t, e.cfg.StatusOut)["good"]; st.State != device.BlobDisabled || st.Message != "HP plug-in not yet supported" {
-			t.Errorf("status = %+v, want disabled with its message", st)
-		}
-	})
-	t.Run("unwritable status file is exit 1", func(t *testing.T) {
-		e := newFetchEnv(t)
-		e.cfg.StatusOut = filepath.Join(t.TempDir(), "missing-dir", "blobs.json")
-		if err := Fetch(context.Background(), e.cfg); err == nil {
-			t.Fatal("Fetch = nil, want an error")
-		}
-	})
-}
-
-type roundTrip func(*http.Request) (*http.Response, error)
-
-func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-// failTransport fails the test on any request.
-func failTransport(t *testing.T) http.RoundTripper {
-	return roundTrip(func(r *http.Request) (*http.Response, error) {
-		t.Errorf("unexpected request to %s", r.URL)
-		return nil, errors.New("no network in this test")
-	})
 }
 
 // --- run loop ---
@@ -430,7 +212,7 @@ func start(t *testing.T, core *Core, report device.ReportFunc) {
 	core.agentWait = testWait
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); core.Loop(ctx, report) }()
+	go func() { defer close(done); _ = core.Loop(ctx, report) }()
 	t.Cleanup(func() { cancel(); <-done })
 }
 
@@ -592,14 +374,15 @@ func TestRunHTTPToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	core, report, err := newRun(Config{ControlPlaneURL: srv.URL, TokenFile: tokenFile, PodUID: "pod-1", Workload: "n1"})
+	core, report, err := newRun(testConfig(t, Config{PanelURL: srv.URL, TokenFile: tokenFile, Name: "N1"}))
 	if err != nil {
 		t.Fatal(err)
 	}
+	core.USBEvents = nil // the host's uevents would interrupt the first report
 	start(t, core, report)
 	first := waitReport(t, got, "pod uid", func(r device.AgentReport) bool { return true })
-	if first.PodUID != "pod-1" || first.Workload != "n1" || first.AppliedHash != "" {
-		t.Errorf("first report = %+v, want pod-1 on workload n1, no applied hash", first)
+	if host, _ := os.Hostname(); first.PodUID != host || first.Workload != "n1" || first.AppliedHash != "" {
+		t.Errorf("first report = %+v, want the host name on workload n1, no applied hash", first)
 	}
 	if !first.Wait || first.Seq != 1 || len(first.Instance) != 16 || first.DesiredVersion != "" {
 		t.Errorf("first report wait %v, seq %d, instance %q, desired version %q; want a held report, seq 1, 16 hex, no version",
@@ -611,13 +394,41 @@ func TestRunHTTPToken(t *testing.T) {
 	if err := os.WriteFile(wrong, []byte("nope"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, report, _ = newRun(Config{ControlPlaneURL: srv.URL, TokenFile: wrong})
+	_, report, _ = newRun(testConfig(t, Config{PanelURL: srv.URL, TokenFile: wrong}))
 	if _, err := report(context.Background(), device.AgentReport{}); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Errorf("wrong token: err = %v, want 401", err)
+		t.Errorf("wrong token file: err = %v, want 401", err)
 	}
-	if _, _, err := newRun(Config{TokenFile: wrong}); err == nil {
-		t.Error("newRun without --control-plane-url succeeded")
+	_, report, _ = newRun(testConfig(t, Config{PanelURL: srv.URL, Token: "s3cret"}))
+	if _, err := report(context.Background(), device.AgentReport{}); err != nil {
+		t.Errorf("token from the environment: err = %v", err)
 	}
+	for _, cfg := range []Config{
+		{TokenFile: wrong},
+		{PanelURL: srv.URL},
+		{PanelURL: srv.URL, Token: "a", TokenFile: wrong},
+		{PanelURL: srv.URL, Token: "a", Name: "-bad"},
+		{PanelURL: srv.URL, Token: "a", Name: "under_score"},
+	} {
+		if _, _, err := newRun(testConfig(t, cfg)); err == nil {
+			t.Errorf("newRun(%+v) succeeded", cfg)
+		}
+	}
+}
+
+// testConfig fills cfg's roots with empty temp dirs and its name, so newRun
+// never reads the host's sysfs.
+func testConfig(t *testing.T, cfg Config) Config {
+	t.Helper()
+	if cfg.SysRoot == "" {
+		cfg.SysRoot = t.TempDir()
+	}
+	if cfg.DevRoot == "" {
+		cfg.DevRoot = t.TempDir()
+	}
+	if cfg.Name == "" {
+		cfg.Name = "dev"
+	}
+	return cfg
 }
 
 func TestReportJSONShape(t *testing.T) {
@@ -820,16 +631,16 @@ func TestQueueWithoutSystemURI(t *testing.T) {
 	}
 }
 
-// newRun wires the real event sources; tests swap the USB one for an
-// injected fake, so they never depend on the host's uevents.
+// newRunUSB is newRun with the real USB source swapped for an injected fake,
+// so tests never depend on the host's uevents.
 func newRunUSB(t *testing.T, cfg Config) (*Core, usbEvents) {
 	t.Helper()
-	core, _, err := newRun(cfg)
+	core, _, err := newRun(testConfig(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if core.USBEvents == nil {
-		t.Fatal("newRun with an inventory file set no USB events")
+		t.Fatal("newRun set no USB events")
 	}
 	ev := make(usbEvents)
 	core.USBEvents = ev.run
@@ -838,11 +649,7 @@ func newRunUSB(t *testing.T, cfg Config) (*Core, usbEvents) {
 
 func TestDeviceVanishes(t *testing.T) {
 	root, printerDir := sysfs(t)
-	invFile := filepath.Join(t.TempDir(), "inventory.json")
-	if err := WriteJSON(invFile, ProbeFile{Inventory: Probe(root, t.TempDir(), nil)}); err != nil {
-		t.Fatal(err)
-	}
-	core, ev := newRunUSB(t, Config{ControlPlaneURL: "http://unused", TokenFile: "unused", InventoryFile: invFile, SysRoot: root})
+	core, ev := newRunUSB(t, Config{PanelURL: "http://unused", Token: "unused", SysRoot: root})
 	p := newPlane(device.DesiredState{})
 	p.hold = time.Minute
 	start(t, core, p.report)
@@ -861,21 +668,20 @@ func TestDeviceVanishes(t *testing.T) {
 	if len(r.Inventory.Devices) != 2 || len(r.Attached) != 1 {
 		t.Errorf("inventory = %+v, attached = %+v, want the inventory unchanged and only the keyboard attached", r.Inventory.Devices, r.Attached)
 	}
-
-	if _, _, err := newRun(Config{ControlPlaneURL: "x", TokenFile: "x", InventoryFile: filepath.Join(root, "missing")}); err == nil {
-		t.Error("newRun with a missing inventory file succeeded")
-	}
 }
 
-// A replugged printer shows at its new address in Attached; the probe's nodes
-// are reported as written.
+// A replugged printer shows at its new address in Attached; the usbfs nodes
+// found at start are reported.
 func TestAttachedReported(t *testing.T) {
 	root, printerDir := sysfs(t)
-	invFile := filepath.Join(t.TempDir(), "inventory.json")
-	if err := WriteJSON(invFile, ProbeFile{Inventory: Probe(root, t.TempDir(), nil), Nodes: []string{"001/005"}}); err != nil {
+	dev := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dev, "bus", "usb", "001"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	core, ev := newRunUSB(t, Config{ControlPlaneURL: "x", TokenFile: "x", InventoryFile: invFile, SysRoot: root})
+	if err := os.WriteFile(filepath.Join(dev, "bus", "usb", "001", "005"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	core, ev := newRunUSB(t, Config{PanelURL: "x", Token: "x", SysRoot: root, DevRoot: dev})
 	p := newPlane(device.DesiredState{})
 	p.hold = time.Minute
 	start(t, core, p.report)
@@ -891,23 +697,6 @@ func TestAttachedReported(t *testing.T) {
 	}
 	ev.fire(t)
 	waitReport(t, p.reports, "printer at address 6", func(r device.AgentReport) bool { return printerAt(r, 6) })
-}
-
-// An inventory file from an older probe (bare Inventory, no nodes) gives nil
-// ProbeNodes: unknown, not "none".
-func TestOldInventoryFormatNoProbeNodes(t *testing.T) {
-	root, _ := sysfs(t)
-	invFile := filepath.Join(t.TempDir(), "inventory.json")
-	if err := WriteJSON(invFile, Probe(root, t.TempDir(), nil)); err != nil {
-		t.Fatal(err)
-	}
-	core, _ := newRunUSB(t, Config{ControlPlaneURL: "x", TokenFile: "x", InventoryFile: invFile, SysRoot: root})
-	p := newPlane(device.DesiredState{})
-	start(t, core, p.report)
-	r := waitReport(t, p.reports, "any", func(device.AgentReport) bool { return true })
-	if r.ProbeNodes != nil || len(r.Inventory.Devices) != 2 {
-		t.Errorf("probe nodes = %#v, inventory = %+v, want nil and the two devices", r.ProbeNodes, r.Inventory.Devices)
-	}
 }
 
 // An event reaches the control plane at once: a USB event cancels the held
@@ -1211,10 +1000,11 @@ func TestBackoff(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("t"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	core, report, err := newRun(Config{ControlPlaneURL: srv.URL, TokenFile: tokenFile})
+	core, report, err := newRun(testConfig(t, Config{PanelURL: srv.URL, TokenFile: tokenFile}))
 	if err != nil {
 		t.Fatal(err)
 	}
+	core.USBEvents = nil
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1228,7 +1018,7 @@ func TestBackoff(t *testing.T) {
 		ch <- time.Time{}
 		return ch
 	}
-	core.Loop(ctx, func(ctx context.Context, r device.AgentReport) (device.DesiredState, error) {
+	_ = core.Loop(ctx, func(ctx context.Context, r device.AgentReport) (device.DesiredState, error) {
 		ds, err := report(ctx, r)
 		if err == nil {
 			t.Error("report to a closed server succeeded")
@@ -1255,7 +1045,7 @@ func TestBackoff(t *testing.T) {
 		ch <- time.Time{}
 		return ch
 	}
-	core.Loop(ctx2, func(ctx context.Context, r device.AgentReport) (device.DesiredState, error) {
+	_ = core.Loop(ctx2, func(ctx context.Context, r device.AgentReport) (device.DesiredState, error) {
 		n++
 		switch n {
 		case 1:
@@ -1270,64 +1060,21 @@ func TestBackoff(t *testing.T) {
 	}
 }
 
-func TestBlobStatusReread(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "blobs.json")
-	core, _, err := newRun(Config{ControlPlaneURL: "x", TokenFile: "x", BlobStatusFile: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if core.BlobEvents == nil {
-		t.Fatal("newRun with a blob status file set no blob events")
-	}
-	p := newPlane(device.DesiredState{})
-	p.hold = time.Minute // only the file watch makes new reports
-	start(t, core, p.report)
-
-	r := waitReport(t, p.reports, "blobs", func(device.AgentReport) bool { return true })
-	if r.Blobs == nil || len(r.Blobs) != 0 {
-		t.Fatalf("no file: blobs = %#v, want []", r.Blobs)
-	}
-	write := func(s string) {
-		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(`[{"id":"hplip-plugin","version":"3.24.4","state":"failed","message":"boom"}]`)
-	waitReport(t, p.reports, "failed blob", func(r device.AgentReport) bool {
-		return len(r.Blobs) == 1 && r.Blobs[0].State == device.BlobFailed && r.Blobs[0].Message == "boom"
-	})
-	write(`[{"id":"hplip-plugin","version":"3.24.4","state":"installed","message":""}]`)
-	waitReport(t, p.reports, "installed blob", func(r device.AgentReport) bool {
-		return len(r.Blobs) == 1 && r.Blobs[0].State == device.BlobInstalled
-	})
-	write(`{not json`)
-	waitReport(t, p.reports, "empty blobs after a malformed file", func(r device.AgentReport) bool { return r.Blobs != nil && len(r.Blobs) == 0 })
-}
-
 func TestBrowse(t *testing.T) {
 	var mu sync.Mutex
 	var seen [][]string
 	svc := device.DNSSDService{Type: device.ServiceIPP, Name: "Printer", Host: "node.local", Port: 631, TXT: map[string]string{"rp": "ipp/print"}}
 	custom := []string{"_custom._tcp"}
-	failed := false
-	browse := func(ctx context.Context, types []string, update func([]device.DNSSDService)) error {
+	core := NewCore("pod", device.Inventory{})
+	core.Browse = func(ctx context.Context, types []string, update func([]device.DNSSDService)) error {
 		mu.Lock()
 		seen = append(seen, types)
-		fail := slices.Equal(types, custom) && !failed
-		failed = failed || fail
 		mu.Unlock()
-		if fail {
-			return errors.New("avahi down")
-		}
 		if slices.Equal(types, custom) {
 			update([]device.DNSSDService{svc})
 		}
 		<-ctx.Done()
 		return ctx.Err()
-	}
-	core, _, err := newRun(Config{ControlPlaneURL: "x", TokenFile: "x", Browse: browse})
-	if err != nil {
-		t.Fatal(err)
 	}
 	p := newPlane(device.DesiredState{Browse: custom})
 	p.hold = time.Minute
@@ -1337,84 +1084,532 @@ func TestBrowse(t *testing.T) {
 	if r.Services == nil || len(r.Services) != 0 {
 		t.Errorf("before any update: services = %#v, want [] and the report still sent", r.Services)
 	}
-	// The failed watch reconnects after 1 s and its update wakes the loop.
 	waitReport(t, p.reports, "services", func(r device.AgentReport) bool { return len(r.Services) == 1 && r.Services[0].Name == "Printer" })
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.ContainsFunc(seen, func(s []string) bool { return slices.Equal(s, device.BrowseTypes) }) ||
-		len(slices.DeleteFunc(slices.Clone(seen), func(s []string) bool { return !slices.Equal(s, custom) })) != 2 {
-		t.Errorf("browsed types = %v, want BrowseTypes before the first desired state, then the desired Browse twice", seen)
+	// Each Browse runs in its own goroutine, so the two calls may record in either order.
+	count := func(want []string) int {
+		n := 0
+		for _, ty := range seen {
+			if slices.Equal(ty, want) {
+				n++
+			}
+		}
+		return n
+	}
+	if len(seen) != 2 || count(device.BrowseTypes) != 1 || count(custom) != 1 {
+		t.Errorf("browsed types = %v, want BrowseTypes once before the first desired state and the desired Browse once", seen)
 	}
 }
 
-// Without PAPPL subscriptions the URL's queues are re-checked at each
-// heartbeat: a queue deleted in PAPPL comes back.
-func TestNoSubscriptionsHeartbeatRechecks(t *testing.T) {
+// Browse returns only on a lost bus: that ends Loop with its error.
+func TestBrowseErrorEndsLoop(t *testing.T) {
+	lost := errors.New("bus connection lost")
+	core := NewCore("pod", device.Inventory{})
+	core.agentWait = testWait
+	core.Browse = func(context.Context, []string, func([]device.DNSSDService)) error { return lost }
+	// The desired state keeps the same types: an empty Browse would cancel the
+	// first Browse before its error lands, and nothing would end Loop.
+	p := newPlane(device.DesiredState{Browse: device.BrowseTypes})
+	p.hold = time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := core.Loop(ctx, p.report); !errors.Is(err, lost) {
+		t.Fatalf("Loop = %v, want %v", err, lost)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("Loop ended by the test deadline")
+	}
+	// A cancelled ctx is no error.
+	core = NewCore("pod", device.Inventory{})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	if err := core.Loop(ctx2, p.report); err != nil {
+		t.Errorf("Loop after cancel = %v, want nil", err)
+	}
+}
+
+// stageCounter counts cycles: Core calls Stage once per cycle.
+func stageCounter(core *Core) *atomic.Int32 {
+	var n atomic.Int32
+	core.Stage = func(context.Context, []device.EULARef) []device.EULAText { n.Add(1); return nil }
+	return &n
+}
+
+// heartbeats waits for n more reports.
+func heartbeats(t *testing.T, p *plane, n int) {
+	t.Helper()
+	for len(p.reports) > 0 {
+		<-p.reports
+	}
+	for range n {
+		waitReport(t, p.reports, "a heartbeat", func(device.AgentReport) bool { return true })
+	}
+}
+
+// Without PAPPL subscriptions a heartbeat re-checks nothing; a Wake reconciles.
+func TestNoSubscriptionsNoHeartbeatRecheck(t *testing.T) {
 	o := hpOptions()
 	o.NoSubscriptions = true
-	fake, url, _ := newPAPPLWith(t, o)
-	p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
-	p.hold = testWait
-	start(t, NewCore("pod", hpInventory()), p.report)
-	waitReport(t, p.reports, "queue ok", func(r device.AgentReport) bool { return queuesOK(r, "printer") })
-	fake.DeleteExternally("Printer")
-	eventually(t, "the queue re-created at a heartbeat", func() bool { return len(fake.Printers()) == 1 })
-}
-
-// With the USB event source down, each heartbeat runs a full cycle: a new
-// device shows without an event, and every queue is reconciled.
-func TestUSBDegradedHeartbeatCycles(t *testing.T) {
-	_, url, o := newPAPPLWith(t, hpOptions())
-	var mu sync.Mutex
-	attached := []device.USBDevice{}
+	fake, url, ops := newPAPPLWith(t, o)
 	core := NewCore("pod", hpInventory())
-	core.Attached = func() []device.USBDevice {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(attached)
-	}
-	core.USBEvents = func(context.Context, func()) error { return errors.New("no netlink here") }
 	p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
 	p.hold = testWait
 	start(t, core, p.report)
 	waitReport(t, p.reports, "queue ok", func(r device.AgentReport) bool { return queuesOK(r, "printer") })
-
-	mu.Lock()
-	attached = []device.USBDevice{hpDevice()}
-	mu.Unlock()
-	waitReport(t, p.reports, "the new device", func(r device.AgentReport) bool { return len(r.Attached) == 1 })
-	n := o.count(goipp.OpGetPrinters)
-	eventually(t, "reconciles at heartbeats", func() bool { return o.count(goipp.OpGetPrinters) >= n+3 })
+	heartbeats(t, p, 2)
+	n := ops.count(goipp.OpGetPrinters)
+	fake.DeleteExternally("Printer")
+	heartbeats(t, p, 5)
+	if got := ops.count(goipp.OpGetPrinters); got != n || len(fake.Printers()) != 0 {
+		t.Fatalf("Get-Printers %d -> %d, printers %d over heartbeats; want no re-check", n, got, len(fake.Printers()))
+	}
+	core.Wake()
+	eventually(t, "the queue re-created after Wake", func() bool { return len(fake.Printers()) == 1 })
 }
 
-// fileEvents signals once its watch is in place, so a write that landed
-// between the first read and the watch is still read.
-func TestFileEventsSignalsWhenWatching(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "blobs.json")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ch := make(chan struct{}, 4)
-	done := make(chan error, 1)
-	go func() {
-		done <- fileEvents(path)(ctx, func() {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
+// With the USB event source down the report says so; a heartbeat re-reads
+// the attached list and runs a cycle only when it changed, which reconciles
+// every queue; a Recheck re-reads at once.
+func TestUSBSourceFailed(t *testing.T) {
+	setup := func(t *testing.T, hold time.Duration) (*Core, *plane, *ops, *atomic.Int32, func([]device.USBDevice)) {
+		t.Helper()
+		_, url, o := newPAPPLWith(t, hpOptions())
+		var mu sync.Mutex
+		attached := []device.USBDevice{}
+		core := NewCore("pod", hpInventory())
+		core.Attached = func() []device.USBDevice {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(attached)
+		}
+		core.USBEvents = func(context.Context, func()) error { return errors.New("no netlink here") }
+		cycles := stageCounter(core)
+		p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
+		p.hold = hold
+		start(t, core, p.report)
+		waitReport(t, p.reports, "queue ok and the fallback message", func(r device.AgentReport) bool {
+			return queuesOK(r, "printer") && r.Message == msgUSBFallback
 		})
-	}()
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no changed call once watching")
+		return core, p, o, cycles, func(d []device.USBDevice) { mu.Lock(); attached = d; mu.Unlock() }
 	}
-	cancel()
+	t.Run("heartbeat", func(t *testing.T) {
+		_, p, o, cycles, set := setup(t, testWait)
+		heartbeats(t, p, 2)
+		n, c := o.count(goipp.OpGetPrinters), cycles.Load()
+		heartbeats(t, p, 5)
+		if got := cycles.Load(); got != c {
+			t.Errorf("cycles %d -> %d over heartbeats with the same attached list, want none", c, got)
+		}
+		set([]device.USBDevice{hpDevice()})
+		waitReport(t, p.reports, "the new device", func(r device.AgentReport) bool { return len(r.Attached) == 1 })
+		if got := o.count(goipp.OpGetPrinters); got <= n {
+			t.Errorf("Get-Printers %d after a changed list, want more than %d", got, n)
+		}
+	})
+	t.Run("recheck", func(t *testing.T) {
+		_, p, _, _, set := setup(t, time.Minute)
+		eventually(t, "a held report", p.holding)
+		set([]device.USBDevice{hpDevice()})
+		p.set(func(p *plane) { p.desired.Recheck++ })
+		select {
+		case <-waitFor(t, p.reports, func(r device.AgentReport) bool { return len(r.Attached) == 1 }):
+		case <-time.After(2 * time.Second):
+			t.Fatal("a Recheck did not re-read the attached list")
+		}
+	})
+}
+
+// A Recheck change calls Recheck and reprobes every device; report recovery
+// calls Recheck once.
+func TestRecheck(t *testing.T) {
+	var rechecks atomic.Int32
+	var mu sync.Mutex
+	var alls []bool
+	core := NewCore("pod", device.Inventory{})
+	core.Recheck = func() { rechecks.Add(1) }
+	core.Reprobe = func(prev device.Inventory, _ []device.USBDevice, all bool) device.Inventory {
+		mu.Lock()
+		alls = append(alls, all)
+		mu.Unlock()
+		return prev
+	}
+	core.minBackoff, core.maxBackoff = time.Millisecond, time.Millisecond
+	p := newPlane(device.DesiredState{})
+	p.err = errors.New("panel away")
+	p.hold = time.Minute
+	start(t, core, p.report)
+	waitReport(t, p.reports, "a failed report", func(device.AgentReport) bool { return true })
+	waitReport(t, p.reports, "another failed report", func(device.AgentReport) bool { return true })
+	if n := rechecks.Load(); n != 0 {
+		t.Fatalf("Recheck calls while failing = %d", n)
+	}
+	p.set(func(p *plane) { p.err = nil })
+	eventually(t, "a held report", p.holding)
+	if n := rechecks.Load(); n != 1 {
+		t.Errorf("Recheck calls after recovery = %d, want 1", n)
+	}
+	p.set(func(p *plane) { p.desired.Recheck = 7 })
+	eventually(t, "Recheck on the change", func() bool { return rechecks.Load() == 2 })
+	eventually(t, "a full reprobe", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Equal(alls, []bool{true})
+	})
+}
+
+// A change of Activity alone is passed on and reported at once, without a
+// cycle.
+func TestActivityOnlyNoCycle(t *testing.T) {
+	fake, url, o := newPAPPLWith(t, hpOptions())
+	core := NewCore("pod", hpInventory())
+	cycles := stageCounter(core)
+	got := make(chan []device.Activity, 10)
+	core.Activity = func(a []device.Activity) { got <- a }
+	p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
+	p.hold = time.Minute
+	start(t, core, p.report)
+	waitReport(t, p.reports, "queue ok", func(r device.AgentReport) bool { return queuesOK(r, "printer") })
+	settled(t, fake, o)
+	eventually(t, "a held report", p.holding)
+	<-got // the first desired state
+	c, n := cycles.Load(), o.count(goipp.OpGetPrinters)
+	act := []device.Activity{{Kind: device.ActivityUpload, ID: "printer"}}
+	p.set(func(p *plane) { p.desired.Activity = act })
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("fileEvents = %v, want nil after cancel", err)
+	case a := <-got:
+		if !reflect.DeepEqual(a, act) {
+			t.Errorf("Activity got %+v, want %+v", a, act)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("fileEvents did not return after cancel")
+		t.Fatal("Activity not called")
+	}
+	version := p.answer().Version
+	waitReport(t, p.reports, "the new desired version", func(r device.AgentReport) bool { return r.DesiredVersion == version })
+	eventually(t, "held again", p.holding)
+	if cycles.Load() != c || o.count(goipp.OpGetPrinters) != n {
+		t.Errorf("cycles %d -> %d, Get-Printers %d -> %d after an activity-only change; want none", c, cycles.Load(), n, o.count(goipp.OpGetPrinters))
+	}
+}
+
+// LocalEvents re-send the report with the new local status and reconcile
+// nothing; ServiceEvents reconcile every queue.
+func TestLocalAndServiceEvents(t *testing.T) {
+	fake, url, o := newPAPPLWith(t, hpOptions())
+	core := NewCore("pod", hpInventory())
+	local, svc := make(usbEvents), make(usbEvents)
+	core.LocalEvents, core.ServiceEvents = local.run, svc.run
+	var msg atomic.Value
+	msg.Store("starting")
+	core.Local = func() LocalStatus {
+		return LocalStatus{Phase: device.PhasePending, Message: msg.Load().(string), Ports: device.Ports{IPP: 9001}, ReachAddress: "192.0.2.1"}
+	}
+	var desired atomic.Int32
+	core.Desired = func(ds *device.DesiredState, _ []device.USBDevice, q []device.QueueResult, _ []device.DNSSDService) {
+		if ds != nil && len(q) == 1 {
+			desired.Add(1)
+		}
+	}
+	p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
+	p.hold = time.Minute
+	start(t, core, p.report)
+	r := waitReport(t, p.reports, "queue ok", func(r device.AgentReport) bool { return queuesOK(r, "printer") })
+	if r.Phase != device.PhasePending || r.Ports.IPP != 9001 || r.ReachAddress != "192.0.2.1" || r.Drains == nil || r.USBDenied == nil {
+		t.Errorf("report local status = %+v", r)
+	}
+	settled(t, fake, o)
+	eventually(t, "Desired called with the queues", func() bool { return desired.Load() > 0 })
+	n := o.count(goipp.OpGetPrinters)
+	msg.Store("downloading driver ps (35 %)")
+	local.fire(t)
+	waitReport(t, p.reports, "the new message", func(r device.AgentReport) bool { return r.Message == "downloading driver ps (35 %)" })
+	if got := o.count(goipp.OpGetPrinters); got != n {
+		t.Errorf("Get-Printers %d -> %d after a local event, want none", n, got)
+	}
+	svc.fire(t)
+	eventually(t, "a reconcile after a service event", func() bool { return o.count(goipp.OpGetPrinters) > n })
+}
+
+// A gated queue is an error with the gate's message, and PAPPL is never
+// asked; Hold reaches Reconcile.
+func TestGateAndHold(t *testing.T) {
+	fake, url, o := newPAPPLWith(t, hpOptions())
+	core := NewCore("pod", hpInventory())
+	var gated atomic.Bool
+	gated.Store(true)
+	core.Gate = func(device.QueueSpec) string {
+		if gated.Load() {
+			return "driver ps is downloading"
+		}
+		return ""
+	}
+	var held atomic.Int32
+	core.Hold = func(id string) bool {
+		if id == "printer" {
+			held.Add(1)
+		}
+		return false
+	}
+	p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
+	p.hold = time.Minute
+	start(t, core, p.report)
+	r := waitReport(t, p.reports, "a queue result", func(r device.AgentReport) bool { return len(r.Queues) == 1 })
+	if q := r.Queues[0]; q.State != device.QueueError || q.Message != "driver ps is downloading" {
+		t.Errorf("gated queue = %+v", q)
+	}
+	if n := o.count(goipp.OpGetPrinters); n != 0 || fake.Subscriptions() != 0 {
+		t.Errorf("Get-Printers %d, subscriptions %d for a gated queue, want none", n, fake.Subscriptions())
+	}
+	gated.Store(false)
+	core.Wake()
+	waitReport(t, p.reports, "queue ok", func(r device.AgentReport) bool { return queuesOK(r, "printer") })
+	if held.Load() == 0 {
+		t.Error("Hold never asked")
+	}
+}
+
+// fakeClaims is an injected Core.Claimed and Core.WatchNodes.
+type fakeClaims struct {
+	mu      sync.Mutex
+	held    map[string]bool
+	watched [][]string
+	changed func(string)
+}
+
+func (f *fakeClaims) claimed(node string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.held[node]
+}
+
+func (f *fakeClaims) watch(_ context.Context, nodes []string, changed func(string)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.watched = append(f.watched, nodes)
+	f.changed = changed
+	return nil
+}
+
+// event sets node's claim and delivers one node event.
+func (f *fakeClaims) event(node string, held bool) {
+	f.mu.Lock()
+	f.held[node] = held
+	ch := f.changed
+	f.mu.Unlock()
+	ch(node)
+}
+
+func (f *fakeClaims) watches() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.watched)
+}
+
+// manualAfter replaces core.after with timers the test fires.
+func manualAfter(core *Core) (waits func() []time.Duration, fire func()) {
+	var mu sync.Mutex
+	var ds []time.Duration
+	var chs []chan time.Time
+	core.after = func(d time.Duration) <-chan time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		ch := make(chan time.Time, 1)
+		ds, chs = append(ds, d), append(chs, ch)
+		return ch
+	}
+	return func() []time.Duration {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(ds)
+		}, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			chs[len(chs)-1] <- time.Time{}
+		}
+}
+
+// A27: claims on the usbfs node of a pending queue whose device is present.
+func TestClaimReleased(t *testing.T) {
+	const node = "001/005"
+	plugged := hpDevice()
+	plugged.Bus, plugged.Address = 1, 5
+	setup := func(t *testing.T, o papplfake.Options, held bool) (*papplfake.System, *ops, *fakeClaims, *plane, func() []time.Duration, func()) {
+		t.Helper()
+		fake, url, ops := newPAPPLWith(t, o)
+		core := NewCore("pod", hpInventory())
+		core.Attached = func() []device.USBDevice { return []device.USBDevice{plugged} }
+		f := &fakeClaims{held: map[string]bool{node: held}}
+		core.Claimed, core.WatchNodes = f.claimed, f.watch
+		waits, fire := manualAfter(core)
+		p := newPlane(device.DesiredState{Queues: []device.QueueSpec{queue(url, "iso_a4_210x297mm")}})
+		p.hold = time.Minute
+		start(t, core, p.report)
+		return fake, ops, f, p, waits, fire
+	}
+	pending := func(r device.AgentReport) bool { return len(r.Queues) == 1 && r.Queues[0].State == device.QueuePending }
+
+	t.Run("a released claim reconciles at once, once per pending episode", func(t *testing.T) {
+		fake, _, f, p, waits, fire := setup(t, papplfake.Options{}, true)
+		waitReport(t, p.reports, "queue pending", pending)
+		eventually(t, "the node watched", func() bool { w := f.watches(); return len(w) == 1 && slices.Equal(w[0], []string{node}) })
+		eventually(t, "a held report", p.holding)
+		if n := fake.FindDevicesCalls(); n != 1 {
+			t.Fatalf("Find-Devices calls = %d, want 1", n)
+		}
+		f.event(node, false)
+		eventually(t, "Find-Devices after the release, inside findBackoff", func() bool { return fake.FindDevicesCalls() == 2 })
+		eventually(t, "the release's K7 timer", func() bool { return len(waits()) >= 2 })
+		if w := waits(); len(w) < 2 || slices.ContainsFunc(w, func(d time.Duration) bool { return d != pendingRetry }) {
+			t.Errorf("waits = %v, want only K7 retries, the release's among them", w)
+		}
+		// Released: no new watch, and another claim and close do nothing.
+		eventually(t, "a held report", p.holding)
+		f.event(node, true)
+		f.event(node, false)
+		time.Sleep(400 * time.Millisecond)
+		if n, w := fake.FindDevicesCalls(), len(f.watches()); n != 2 || w != 1 {
+			t.Fatalf("after a second release: Find-Devices %d, watches %d; want 2 and 1", n, w)
+		}
+		// K7 fires: the node is a candidate again.
+		f.mu.Lock()
+		f.held[node] = true
+		f.mu.Unlock()
+		fire()
+		eventually(t, "the node watched again", func() bool { return len(f.watches()) == 2 })
+		eventually(t, "a held report", p.holding)
+		f.event(node, false)
+		eventually(t, "Find-Devices after the next release", func() bool { return fake.FindDevicesCalls() == 3 })
+	})
+	t.Run("a close while the claim remains does nothing", func(t *testing.T) {
+		fake, _, f, p, _, _ := setup(t, papplfake.Options{}, true)
+		waitReport(t, p.reports, "queue pending", pending)
+		eventually(t, "the node watched", func() bool { return len(f.watches()) == 1 })
+		eventually(t, "a held report", p.holding)
+		for len(p.reports) > 0 {
+			<-p.reports
+		}
+		f.event(node, true)
+		waitReport(t, p.reports, "the cycle after the event", func(device.AgentReport) bool { return true })
+		if n := fake.FindDevicesCalls(); n != 1 {
+			t.Errorf("Find-Devices calls = %d, want 1", n)
+		}
+	})
+	t.Run("a close on a node with no claim at the last scan does nothing; K7 still fires", func(t *testing.T) {
+		fake, ops, f, p, waits, fire := setup(t, papplfake.Options{}, false)
+		waitReport(t, p.reports, "queue pending", pending)
+		eventually(t, "the node watched", func() bool { return len(f.watches()) == 1 })
+		eventually(t, "a held report", p.holding)
+		f.event(node, false)
+		time.Sleep(400 * time.Millisecond)
+		// Get-Printers is not counted here: the agent's own startup cycles can
+		// still run one. A release would show as a second Find-Devices.
+		if n, w := fake.FindDevicesCalls(), len(f.watches()); n != 1 || w != 1 {
+			t.Fatalf("after an unclaimed close: Find-Devices %d, watches %d; want 1 and 1", n, w)
+		}
+		n := ops.count(goipp.OpGetPrinters)
+		if w := waits(); len(w) == 0 || slices.ContainsFunc(w, func(d time.Duration) bool { return d != pendingRetry }) {
+			t.Fatalf("waits = %v, want the K7 retry", w)
+		}
+		fire()
+		eventually(t, "the K7 reconcile", func() bool { return ops.count(goipp.OpGetPrinters) > n })
+	})
+	t.Run("an ok queue is never watched", func(t *testing.T) {
+		_, _, f, p, _, _ := setup(t, hpOptions(), true)
+		waitReport(t, p.reports, "queue ok", func(r device.AgentReport) bool { return queuesOK(r, "printer") })
+		eventually(t, "a held report", p.holding)
+		if w := f.watches(); len(w) != 0 {
+			t.Errorf("watches = %v, want none", w)
+		}
+	})
+}
+
+// fakeProc writes /proc entries: pid's exe link and a stat naming its parent.
+func fakeProc(t *testing.T, root string, pid, parent int, comm, exe string) {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(pid))
+	if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, filepath.Join(dir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+	stat := fmt.Sprintf("%d (%s) S %d 1 1 0 -1", pid, comm, parent)
+	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAppProcess(t *testing.T) {
+	apps := appNames(catalog.Default())
+	if !slices.Contains(apps, "ps-printer-app") || slices.Contains(apps, "") {
+		t.Fatalf("app names = %q", apps)
+	}
+	proc := t.TempDir()
+	farm := "/data/drivers/gen-3/usr/local/bin/ps-printer-app"
+	fakeProc(t, proc, 10, 1, "ps-printer-app", farm)
+	fakeProc(t, proc, 11, 1, "ps-printer-app", farm+" (deleted)")
+	fakeProc(t, proc, 13, 10, "ps-printer-app", farm) // the forked copy that execs a backend
+	fakeProc(t, proc, 12, 13, "usb", "/usr/lib/cups/backend/usb")
+	fakeProc(t, proc, 14, 12, "sh", "/usr/bin/dash")
+	fakeProc(t, proc, 20, 1, "airsaned", "/usr/local/bin/airsaned")
+	fakeProc(t, proc, 21, 1, "ipp-usb", "/usr/local/sbin/ipp-usb")
+	fakeProc(t, proc, 22, 21, "a) b (c", "/usr/bin/dash")
+	for pid, want := range map[int]bool{10: true, 11: true, 12: false, 20: false, 21: false} {
+		if got := appProcess(proc, pid, apps); got != want {
+			t.Errorf("appProcess(%d) = %v, want %v", pid, got, want)
+		}
+	}
+	for pid, want := range map[int]bool{10: true, 11: true, 12: true, 14: true, 20: false, 21: false, 22: false, 99: false} {
+		if got := fromApp(proc, pid, apps); got != want {
+			t.Errorf("fromApp(%d) = %v, want %v", pid, got, want)
+		}
+	}
+	if p, err := ppid(proc, 22); err != nil || p != 21 {
+		t.Errorf("ppid of a command with spaces and parentheses = %d, %v; want 21", p, err)
+	}
+
+	// Claimed: a backend of the app holding the node is no claim; AirSane is.
+	dev := t.TempDir()
+	path := filepath.Join(dev, "bus", "usb", "001", "005")
+	hold := func(pid int) {
+		t.Helper()
+		if err := os.Symlink(path, filepath.Join(proc, strconv.Itoa(pid), "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimed, _ := claims(proc, dev, apps)
+	hold(12)
+	if claimed("001/005") {
+		t.Error("the app's backend counts as a claim")
+	}
+	hold(20)
+	if !claimed("001/005") {
+		t.Error("AirSane holding the node is no claim")
+	}
+	if claimed("001/006") {
+		t.Error("a node nobody holds is claimed")
+	}
+}
+
+func TestReprober(t *testing.T) {
+	root, printerDir := sysfs(t)
+	reprobe := NewReprober(root, t.TempDir())
+	all, err := usb.Enumerate(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := device.USBDevice{VendorID: "dead", ProductID: "beef", DeviceID: "MFG:Gone;"}
+	keyboard := all[0]
+	keyboard.DeviceID = "kept"
+	inv := reprobe(device.Inventory{Devices: []device.USBDevice{gone, keyboard}}, all, false)
+	if len(inv.Devices) != 3 || inv.Devices[0].VendorID != "dead" || inv.Devices[1].DeviceID != "kept" || inv.Devices[2].VendorID != "03f0" {
+		t.Errorf("new keys only: %+v, want the old devices as they were and the printer added", inv.Devices)
+	}
+	if err := os.RemoveAll(printerDir); err != nil {
+		t.Fatal(err)
+	}
+	inv = reprobe(inv, all, true)
+	if len(inv.Devices) != 1 || inv.Devices[0].VendorID != "046d" || inv.Devices[0].DeviceID != "" {
+		t.Errorf("all: %+v, want a fresh probe (the keyboard alone)", inv.Devices)
 	}
 }

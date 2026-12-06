@@ -10,7 +10,7 @@ This patch is pagewire's own: it adds pappl-retrofit/fork-gate.c to the
 library. Upstream report, open and unfixed:
 https://github.com/OpenPrinting/pappl-retrofit/issues/35
 Drop this patch, images/driver/fork-gate-test.c and the fork gate steps in
-images/driver/Dockerfile once that issue is fixed: when libcupsfilters and
+images/device/Dockerfile once that issue is fixed: when libcupsfilters and
 libppd no longer run filter functions in a forked child, or pappl-retrofit
 no longer calls them from a multi-threaded process.
 

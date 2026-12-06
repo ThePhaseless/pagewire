@@ -20,9 +20,10 @@ const (
 	// stageRetry is the delay after a first failure; it doubles with each
 	// failure in a row up to stageRetryMax, since a failure after a full
 	// download (a bad checksum, a cut transfer) downloads the archive again.
+	// shortcut: a registry or vendor server that is down announces nothing when it is back; only Check again (Recheck) is an event
 	stageRetry    = 5 * time.Minute
 	stageRetryMax = 6 * time.Hour
-	// MsgNoBlobVolume is the EULA message when the agent has no --blob-dir.
+	// MsgNoBlobVolume is the EULA message when the stager has no blob directory.
 	MsgNoBlobVolume = "no blob volume"
 )
 
@@ -96,6 +97,25 @@ func (s *Stager) Stage(ctx context.Context, refs []device.EULARef) []device.EULA
 		out = append(out, e.res)
 	}
 	return out
+}
+
+// Retry makes the next Stage call retry every failed ref now (Check again,
+// or the panel reachable again), and wakes the loop when there is one.
+func (s *Stager) Retry() {
+	s.mu.Lock()
+	due := false
+	for _, e := range s.entries {
+		if e.timer != nil {
+			e.timer.Stop()
+			e.timer = nil
+		}
+		e.retryAt = time.Time{}
+		due = due || e.res.State == device.EULAFailed && !e.running
+	}
+	s.mu.Unlock()
+	if due && s.Wake != nil {
+		s.Wake()
+	}
 }
 
 func (s *Stager) clock() time.Time {

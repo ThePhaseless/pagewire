@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# The device container's entrypoint: agent prepare writes the scandir, then s6-svscan runs as PID 1.
+/pagewire agent prepare
+exec s6-svscan /run/service

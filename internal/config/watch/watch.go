@@ -126,6 +126,7 @@ func watchFS(dir string) (<-chan fsnotify.Event, <-chan error, func() error, err
 
 func (w *Watcher[T]) loop(ctx context.Context, events <-chan fsnotify.Event, errs <-chan error, closeFn func() error) {
 	defer func() { _ = closeFn() }()
+	// shortcut: inotify misses changes made on another NFS/SMB client or is unavailable; no local event exists for them
 	resync := time.NewTicker(w.Resync)
 	defer resync.Stop()
 	if events != nil && !w.remoteFS(w.Dir) {

@@ -3,6 +3,7 @@ package printing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -131,6 +132,9 @@ func TestWatchUnsupported(t *testing.T) {
 	if err := c.WatchJob(context.Background(), 1, changed); !errors.Is(err, ippnotify.ErrUnsupported) {
 		t.Errorf("WatchJob = %v, want ErrUnsupported", err)
 	}
+	if err := c.WatchJobs(context.Background(), changed); !errors.Is(err, ippnotify.ErrUnsupported) {
+		t.Errorf("WatchJobs = %v, want ErrUnsupported", err)
+	}
 	if len(ch) != 0 {
 		t.Errorf("changed called %d times, want 0", len(ch))
 	}
@@ -176,5 +180,45 @@ func TestWatchJobGone(t *testing.T) {
 	changed, _ := signal()
 	if err := c.WatchJob(context.Background(), 99, changed); !errors.Is(err, ippnotify.ErrRefused) {
 		t.Errorf("WatchJob(unknown) = %v, want ErrRefused", err)
+	}
+}
+
+// WatchJobs follows every job on the queue, and keeps watching after one
+// completes.
+func TestWatchJobs(t *testing.T) {
+	fake, _, c := fakeQueue(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	changed, ch := signal()
+	done := make(chan error, 1)
+	go func() { done <- c.WatchJobs(ctx, changed) }()
+	waitSignal(t, ch, "after subscribing")
+
+	for i := range 2 {
+		cj := c.request(goipp.OpCreateJob)
+		cj.Operation.Add(goipp.MakeAttribute("job-name", goipp.TagName, goipp.String("doc")))
+		rsp, err := c.do(ctx, cj, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sd := c.request(goipp.OpSendDocument)
+		sd.Operation.Add(goipp.MakeAttribute("job-id", goipp.TagInteger, goipp.Integer(int32(ints(rsp.Job, "job-id")[0])))) //nolint:gosec // small test id
+		sd.Operation.Add(goipp.MakeAttribute("last-document", goipp.TagBoolean, goipp.Boolean(true)))
+		if _, err := c.do(ctx, sd, strings.NewReader("%PDF-")); err != nil {
+			t.Fatal(err)
+		}
+		waitSignal(t, ch, fmt.Sprintf("after job %d", i))
+	}
+	ids, err := c.ActiveJobs(ctx)
+	if err != nil || len(ids) != 0 {
+		t.Errorf("ActiveJobs after both completed = %v, %v; want none", ids, err)
+	}
+
+	cancel()
+	if err := waitErr(t, done); !errors.Is(err, context.Canceled) {
+		t.Errorf("WatchJobs = %v, want context.Canceled", err)
+	}
+	if n := fake.Subscriptions(); n != 0 {
+		t.Errorf("subscriptions after cancel = %d, want 0", n)
 	}
 }

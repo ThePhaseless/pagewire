@@ -87,12 +87,15 @@ type Scans interface {
 	Caps(ctx context.Context, id string) (apitypes.ScannerCaps, error)
 }
 
-// Agent is the internal agent endpoint's backend. With a nil Tokens every
-// request gets 401 (the sim backend reports in-process).
+// Agent is the internal agent endpoint's backend. With a Token shorter than
+// MinAgentToken every request gets 401 (the sim backend reports in-process).
 type Agent struct {
 	Report device.ReportFunc
-	Tokens device.AgentTokenSource
+	Token  string
 }
+
+// MinAgentToken is the shortest agent token the endpoint accepts.
+const MinAgentToken = 32
 
 // Deps is everything the API needs. Store, Check, Config, Status, Setup,
 // Printers and Scans are required.
@@ -128,6 +131,14 @@ type Deps struct {
 	// OnJob is called after each job event; serve refreshes the controller so
 	// push-less printers' status follows a pagewire job. nil: none.
 	OnJob func()
+	// Busy marks a printer or scanner busy with a panel upload or scan
+	// (device.ActivityUpload, device.ActivityScan) until the returned func
+	// runs, so a pending device restart waits for it. nil: none.
+	Busy func(kind, id string) (done func())
+	// Refuse is the device-restarting 503 detail while a pending device
+	// restart refuses new work of kind on printer or scanner id, else "".
+	// nil: never.
+	Refuse func(kind, id string) string
 	// AllowedHosts are the Host names (port ignored, any case; IPv6 in
 	// brackets) the public routes answer, others get 421. Empty: no check.
 	// /healthz and /readyz are exempt.
@@ -377,4 +388,26 @@ func (s *server) readyz(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	_, _ = io.WriteString(w, "ok")
+}
+
+// busy is Deps.Busy, a no-op without one.
+func (s *server) busy(kind, id string) func() {
+	if s.d.Busy == nil {
+		return func() {}
+	}
+	return s.d.Busy(kind, id)
+}
+
+// refused writes the device-restarting 503 and reports true while Deps.Refuse
+// refuses new work of kind on id.
+func (s *server) refused(w http.ResponseWriter, kind, id string) bool {
+	if s.d.Refuse == nil {
+		return false
+	}
+	detail := s.d.Refuse(kind, id)
+	if detail == "" {
+		return false
+	}
+	writeProblem(w, http.StatusServiceUnavailable, "device-restarting", detail)
+	return true
 }

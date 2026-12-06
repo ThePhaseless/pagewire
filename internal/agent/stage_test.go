@@ -56,16 +56,18 @@ func TestStageNoBlobDir(t *testing.T) {
 	}
 }
 
-// TestRunWiresBlobDir: agent run's core stages through --blob-dir.
+// TestRunWiresBlobDir: agent run's core stages into <data>/blobs.
 func TestRunWiresBlobDir(t *testing.T) {
-	core, _, err := newRun(Config{ControlPlaneURL: "http://127.0.0.1:1", TokenFile: "token"})
+	cfg := Config{PanelURL: "http://127.0.0.1:1", Token: "t", SysRoot: t.TempDir(), DevRoot: t.TempDir()}
+	core, _, err := newRun(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := core.Stage(context.Background(), []device.EULARef{hplipRef(t)}); len(got) != 1 || got[0].Message != MsgNoBlobVolume {
-		t.Errorf("without --blob-dir: %+v", got)
+		t.Errorf("without a data dir: %+v", got)
 	}
-	core, _, err = newRun(Config{ControlPlaneURL: "http://127.0.0.1:1", TokenFile: "token", BlobDir: t.TempDir()})
+	cfg.Settings.DataDir = t.TempDir()
+	core, _, err = newRun(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +79,7 @@ func TestRunWiresBlobDir(t *testing.T) {
 		got := core.Stage(context.Background(), nope)
 		if got[0].State == device.EULAFailed {
 			if got[0].Message == MsgNoBlobVolume {
-				t.Fatal("--blob-dir not passed to the stager")
+				t.Fatal("the data dir not passed to the stager")
 			}
 			break
 		}
@@ -224,7 +226,7 @@ func TestStageFromSyntheticVendor(t *testing.T) {
 	}
 	ref := hplipRef(t)
 	got := waitStage(t, s, []device.EULARef{ref}, func(e []device.EULAText) bool { return e[0].State != device.EULAPending })
-	if got[0].State != device.EULAAvailable || got[0].Text != blobtest.License || got[0].TextSHA256 != licenseSHA {
+	if got[0].State != device.EULAAvailable || got[0].Text != blobtest.License || got[0].TextSHA256 != blobs.TextSHA256([]byte(blobtest.License)) {
 		t.Fatalf("Stage = %+v", got[0])
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".staging", base.ID, ref.Version, "hplip.run")); err != nil {
@@ -255,7 +257,7 @@ func TestCoreReportsStagedEULAs(t *testing.T) {
 	core.Stage = s.Stage
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); core.Loop(ctx, p.report) }() // the plane answers at once: a 20 s heartbeat
+	go func() { defer close(done); _ = core.Loop(ctx, p.report) }() // the plane answers at once: a 20 s heartbeat
 	defer func() { cancel(); <-done }()
 	waitReport(t, p.reports, "a pending EULA", func(r device.AgentReport) bool {
 		return len(r.EULAs) == 1 && r.EULAs[0].State == device.EULAPending
@@ -298,4 +300,53 @@ func TestStageRetryWakes(t *testing.T) {
 	wait(2)                             // pending to failed, then the retry timer
 	s.Stage(context.Background(), refs) // due: starts the second run
 	wait(3)                             // the second failure changed nothing, its timer still fires (after 100 ms)
+}
+
+// TestStagerRetry: Retry makes the next Stage retry a failed ref at once,
+// before its backoff ends, stops its timer and wakes the loop; with nothing
+// failed it wakes nobody.
+func TestStagerRetry(t *testing.T) {
+	var calls, wakes atomic.Int64
+	s := &Stager{
+		Dir: t.TempDir(), retry: time.Hour,
+		Wake: func() { wakes.Add(1) },
+		text: func(context.Context, device.EULARef) ([]byte, error) {
+			calls.Add(1)
+			return nil, errors.New("vendor down")
+		},
+	}
+	s.Retry() // no entries: nothing to do
+	if wakes.Load() != 0 {
+		t.Fatalf("Retry without entries woke the loop")
+	}
+	refs := []device.EULARef{hplipRef(t)}
+	waitStage(t, s, refs, func(e []device.EULAText) bool { return e[0].State == device.EULAFailed })
+	waitStage(t, s, refs, func([]device.EULAText) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.entries[refs[0]].running
+	})
+	s.Stage(context.Background(), refs)
+	if calls.Load() != 1 {
+		t.Fatalf("retried within the hour: %d calls", calls.Load())
+	}
+	before := wakes.Load()
+	s.Retry()
+	if wakes.Load() != before+1 {
+		t.Errorf("Retry with a failed ref: wakes %d, want %d", wakes.Load(), before+1)
+	}
+	s.mu.Lock()
+	timer := s.entries[refs[0]].timer
+	s.mu.Unlock()
+	if timer != nil {
+		t.Error("Retry left the retry timer armed")
+	}
+	s.Stage(context.Background(), refs)
+	deadline := time.Now().Add(10 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("no retry after Retry: %d calls", calls.Load())
+	}
 }

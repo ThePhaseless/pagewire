@@ -14,7 +14,16 @@
 // printer-created, printer-deleted, printer-config-changed on every successful
 // Set-Printer-Attributes (changed or not), job-state-changed and job-completed.
 // Leases never expire, and a deleted queue's subscriptions stay, as in PAPPL
-// until their lease ends.
+// until their lease ends. A printer subscription to job events gets them for
+// every job on its queue.
+//
+// Hold-New-Jobs and Release-Held-New-Jobs follow PAPPL 1.4.12: while a queue
+// holds, printer-state-reasons lists hold-new-jobs, new jobs are held (state
+// 4) and a raster document (image/pwg-raster, image/urf) is refused with
+// server-error-not-accepting-jobs, aborting its job. A held job keeps its
+// document and completes on release; a job created with a job-hold-until
+// other than no-hold stays held. Both operations emit printer-config-changed
+// and answer not-possible when they would change nothing.
 package papplfake
 
 import (
@@ -107,13 +116,18 @@ type Printer struct {
 	Location                    string
 	Defaults                    device.PrintSettings // the queue's current *-default values
 	Jobs                        int
+	HoldNewJobs                 bool // Hold-New-Jobs is in effect
 }
 
 type job struct {
 	id      int
 	name    string
-	state   goipp.Integer // 3 pending, 9 completed
+	state   goipp.Integer // 3 pending, 4 held, 9 completed
 	created time.Time
+	// holdUntil: created with a job-hold-until other than no-hold, so
+	// Release-Held-New-Jobs leaves it held.
+	holdUntil bool
+	doc       bool // its document arrived while it was held
 }
 
 type queue struct {
@@ -144,6 +158,8 @@ type System struct {
 	nextSub int
 	wake    chan struct{} // closed and replaced on every event, like PAPPL's broadcast
 	gets    int           // Get-Notifications served
+	holds   int           // Hold-New-Jobs served
+	frees   int           // Release-Held-New-Jobs served
 }
 
 // New returns a fake system with no queues.
@@ -169,6 +185,22 @@ func (s *System) GetNotificationsCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.gets
+}
+
+// HoldCalls returns how many Hold-New-Jobs requests the system has served,
+// refused ones included.
+func (s *System) HoldCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.holds
+}
+
+// ReleaseCalls returns how many Release-Held-New-Jobs requests the system has
+// served, refused ones included.
+func (s *System) ReleaseCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.frees
 }
 
 // Subscriptions returns how many subscriptions are live (created, not cancelled).
@@ -565,8 +597,36 @@ func (s *System) printerOp(op goipp.Op, q *queue, req, rsp *goipp.Message, body 
 			return r
 		}
 		s.emit(ippnotify.EventPrinterConfigChanged, q, nil) // even when nothing changed, as PAPPL
+	case goipp.OpHoldNewJobs:
+		s.holds++
+		if q.HoldNewJobs {
+			return fail(goipp.StatusErrorNotPossible, "Jobs already being held.")
+		}
+		q.HoldNewJobs = true
+		s.emit(ippnotify.EventPrinterConfigChanged, q, nil)
+	case goipp.OpReleaseHeldNewJobs:
+		s.frees++
+		if !q.HoldNewJobs {
+			return fail(goipp.StatusErrorNotPossible, "Jobs not being held.")
+		}
+		q.HoldNewJobs = false
+		s.emit(ippnotify.EventPrinterConfigChanged, q, nil)
+		for _, j := range q.jobs {
+			switch {
+			case j.state != 4 || j.holdUntil:
+			case j.doc: // the fake prints a document as soon as it may
+				s.setJobState(q, j, 5)
+				s.setJobState(q, j, 9)
+			default:
+				s.setJobState(q, j, 3)
+			}
+		}
 	case goipp.OpCreateJob:
-		j := &job{id: s.nextJob, name: pappl.First(req.Operation, "job-name"), state: 3, created: time.Now()}
+		hu := pappl.First(req.Job, "job-hold-until")
+		j := &job{id: s.nextJob, name: pappl.First(req.Operation, "job-name"), state: 3, created: time.Now(), holdUntil: hu != "" && hu != "no-hold"}
+		if q.HoldNewJobs || j.holdUntil {
+			j.state = 4
+		}
 		s.nextJob++
 		q.jobs = append(q.jobs, j)
 		rsp.Job = jobAttrs(j)
@@ -575,10 +635,17 @@ func (s *System) printerOp(op goipp.Op, q *queue, req, rsp *goipp.Message, body 
 		if j == nil {
 			return fail(goipp.StatusErrorNotFound, "Job not found.")
 		}
-		if j.state != 3 {
+		if (j.state != 3 && j.state != 4) || j.doc {
 			return fail(goipp.StatusErrorNotPossible, "Job is not pending.")
 		}
-		s.setJobState(q, j, 5) // processing
+		f := pappl.First(req.Operation, "document-format")
+		if q.HoldNewJobs && (f == "image/pwg-raster" || f == "image/urf") {
+			s.setJobState(q, j, 8) // aborted, as PAPPL's abort_job
+			return fail(goipp.StatusErrorNotAcceptingJobs, "Currently holding new jobs.")
+		}
+		if j.state == 3 {
+			s.setJobState(q, j, 5) // processing
+		}
 		path := ""
 		if s.opts.OutputDir != "" {
 			path = filepath.Join(s.opts.OutputDir, q.Resource+"-"+strconv.Itoa(j.id)+".bin")
@@ -591,7 +658,15 @@ func (s *System) printerOp(op goipp.Op, q *queue, req, rsp *goipp.Message, body 
 			s.setJobState(q, j, 8) // aborted
 			return fail(goipp.StatusErrorInternal, "%v", err)
 		}
-		s.setJobState(q, j, 9) // completed
+		switch j.state {
+		case 4:
+			j.doc = true // printed on release
+		case 3: // released while its document arrived
+			s.setJobState(q, j, 5)
+			fallthrough
+		default:
+			s.setJobState(q, j, 9) // completed
+		}
 		rsp.Job = jobAttrs(j)
 	case goipp.OpGetJobAttributes:
 		j := q.job(req)
@@ -840,6 +915,10 @@ func jobAttrs(j *job) goipp.Attributes {
 }
 
 func (s *System) printerAttrs(q *queue, host string) goipp.Attributes {
+	reason := "none"
+	if q.HoldNewJobs {
+		reason = "hold-new-jobs"
+	}
 	attrs := goipp.Attributes{
 		goipp.MakeAttribute("printer-id", goipp.TagInteger, goipp.Integer(int32(q.ID))), //nolint:gosec // small counter
 		goipp.MakeAttribute("printer-name", goipp.TagName, goipp.String(q.Name)),
@@ -850,7 +929,7 @@ func (s *System) printerAttrs(q *queue, host string) goipp.Attributes {
 		goipp.MakeAttribute("printer-device-id", goipp.TagText, goipp.String(q.DeviceID)),
 		goipp.MakeAttribute("printer-location", goipp.TagText, goipp.String(q.Location)),
 		goipp.MakeAttribute("printer-state", goipp.TagEnum, goipp.Integer(3)), // idle
-		goipp.MakeAttribute("printer-state-reasons", goipp.TagKeyword, goipp.String("none")),
+		goipp.MakeAttribute("printer-state-reasons", goipp.TagKeyword, goipp.String(reason)),
 		goipp.MakeAttribute("printer-is-accepting-jobs", goipp.TagBoolean, goipp.Boolean(true)),
 	}
 	return append(attrs, capsAttrs(s.opts.Caps, q.Defaults)...)

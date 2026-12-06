@@ -19,8 +19,8 @@ func svc(typ, name string, port int, txt ...string) device.DNSSDService {
 	return device.DNSSDService{Type: typ, Name: name, Port: port, TXT: m}
 }
 
-// Docker reports endpoints like k8s (agent-browsed services plus HostIP);
-// only sim takes them from the observation.
+// The devices backend reports agent-browsed services plus HostIP; only sim
+// takes them from the observation.
 func TestEndpointsByBackend(t *testing.T) {
 	cat := catalog.Default()
 	hp := catalog.Fixture("ippusb-mfp").Devices[0]
@@ -36,8 +36,7 @@ func TestEndpointsByBackend(t *testing.T) {
 	p, ps := config.Printer{ID: "p"}, device.PrinterSpec{ID: "p", Family: "ipp-usb"}
 	sc, ss := config.Scanner{ID: "s"}, device.ScannerSpec{ID: "s", Family: "ipp-usb"}
 	for _, tc := range []struct{ backend, ipp, escl string }{
-		{BackendK8s, "ipp://192.168.1.20:60000/ipp/print", "http://192.168.1.20:60000/eSCL"},
-		{BackendDocker, "ipp://192.168.1.20:60000/ipp/print", "http://192.168.1.20:60000/eSCL"},
+		{BackendDevices, "ipp://192.168.1.20:60000/ipp/print", "http://192.168.1.20:60000/eSCL"},
 		{BackendSim, "ipp://sim/printer", "http://sim/eSCL"},
 	} {
 		e := printerEndpoint(cat, tc.backend, w, p, ps, hp)
@@ -66,21 +65,21 @@ func TestIPPUSBMatchesByTXT(t *testing.T) {
 	}
 	w := workloadIn{obs: device.Observation{HostIP: "10.0.0.1"}, rs: &reportState{r: device.AgentReport{Services: services}}}
 	ps := device.PrinterSpec{Family: "ipp-usb"}
-	if e := printerEndpoint(cat, BackendK8s, w, config.Printer{}, ps, hp); e.uri != "ipp://10.0.0.1:60001/ipp/print" || e.dnssd != "ZZZ HP" {
+	if e := printerEndpoint(cat, BackendDevices, w, config.Printer{}, ps, hp); e.uri != "ipp://10.0.0.1:60001/ipp/print" || e.dnssd != "ZZZ HP" {
 		t.Errorf("HP printer %+v", e)
 	}
-	if e := printerEndpoint(cat, BackendK8s, w, config.Printer{}, ps, other); e.dnssd != "AAA Canon" {
+	if e := printerEndpoint(cat, BackendDevices, w, config.Printer{}, ps, other); e.dnssd != "AAA Canon" {
 		t.Errorf("Canon printer %+v", e)
 	}
 	ss := device.ScannerSpec{Family: "ipp-usb"}
-	if e := scannerEndpoint(cat, BackendK8s, w, config.Scanner{}, ss, hp, nil); e.uri != "http://10.0.0.1:60001/eSCL" || e.dnssd != "ZZZ HP scan" {
+	if e := scannerEndpoint(cat, BackendDevices, w, config.Scanner{}, ss, hp, nil); e.uri != "http://10.0.0.1:60001/eSCL" || e.dnssd != "ZZZ HP scan" {
 		t.Errorf("HP scanner %+v, want the eSCL instance on the printer's port", e)
 	}
 	// Without the TXT keys (ipp-usb releases after 0.9.34): the single candidate.
 	single := workloadIn{obs: w.obs, rs: &reportState{r: device.AgentReport{Services: []device.DNSSDService{
 		svc(device.ServiceIPP, "HP", 60002, "rp", "ipp/print"),
 	}}}}
-	if e := printerEndpoint(cat, BackendK8s, single, config.Printer{}, ps, hp); e.uri != "ipp://10.0.0.1:60002/ipp/print" {
+	if e := printerEndpoint(cat, BackendDevices, single, config.Printer{}, ps, hp); e.uri != "ipp://10.0.0.1:60002/ipp/print" {
 		t.Errorf("single candidate %+v", e)
 	}
 }
@@ -97,14 +96,14 @@ func TestAirSaneMatchesByTy(t *testing.T) {
 	}
 	w := workloadIn{obs: device.Observation{HostIP: "10.0.0.1"}, rs: &reportState{r: device.AgentReport{Services: services}}}
 	air := device.ScannerSpec{Family: "airsane"}
-	if e := scannerEndpoint(cat, BackendK8s, w, config.Scanner{}, air, sam, nil); e.dnssd != "B" {
+	if e := scannerEndpoint(cat, BackendDevices, w, config.Scanner{}, air, sam, nil); e.dnssd != "B" {
 		t.Errorf("Samsung %+v", e)
 	}
-	if e := scannerEndpoint(cat, BackendK8s, w, config.Scanner{}, air, lide, nil); e.dnssd != "A" {
+	if e := scannerEndpoint(cat, BackendDevices, w, config.Scanner{}, air, lide, nil); e.dnssd != "A" {
 		t.Errorf("LiDE %+v", e)
 	}
 	sim := device.ScannerSpec{Family: "sim"}
-	if e := scannerEndpoint(cat, BackendK8s, w, config.Scanner{}, sim, device.USBDevice{}, []device.USBDevice{sam, lide}); e.dnssd != "C" {
+	if e := scannerEndpoint(cat, BackendDevices, w, config.Scanner{}, sim, device.USBDevice{}, []device.USBDevice{sam, lide}); e.dnssd != "C" {
 		t.Errorf("simulated scanner %+v, want the instance no USB scanner matches", e)
 	}
 }
@@ -122,41 +121,9 @@ func TestSimulatedPrinterEndpoint(t *testing.T) {
 		{[]device.DNSSDService{svc(device.ServiceIPP, "Other", 9999, "rp", "ipp/print")}, "", ""},
 	} {
 		w := workloadIn{obs: device.Observation{HostIP: "10.0.0.1"}, rs: &reportState{r: device.AgentReport{Services: tc.services}}}
-		e := printerEndpoint(cat, BackendK8s, w, config.Printer{Name: "Living room printer"}, device.PrinterSpec{Family: "sim", Port: 8631}, device.USBDevice{})
+		e := printerEndpoint(cat, BackendDevices, w, config.Printer{Name: "Living room printer"}, device.PrinterSpec{Family: "sim", Port: 8631}, device.USBDevice{})
 		if e.uri != tc.uri || e.dnssd != tc.name {
 			t.Errorf("%+v, want %q %q", e, tc.uri, tc.name)
-		}
-	}
-}
-
-func TestLossKey(t *testing.T) {
-	p := catalog.Fixture("ippusb-mfp").Devices[0]
-	at := func(addr int) device.USBDevice { d := p; d.Address, d.DeviceID = addr, ""; return d }
-	rep := func(inv []device.USBDevice, att []device.USBDevice, nodes []string) *device.AgentReport {
-		return &device.AgentReport{Inventory: device.Inventory{Devices: inv}, Attached: att, ProbeNodes: nodes}
-	}
-	moved := at(5)
-	for name, tc := range map[string]struct {
-		k8s, docker, printer, idKnown bool
-		r                             *device.AgentReport
-		want                          string
-	}{
-		"healthy":           {k8s: true, r: rep([]device.USBDevice{p}, []device.USBDevice{at(4)}, []string{p.Node()})},
-		"old agent":         {k8s: true, r: rep([]device.USBDevice{p}, nil, nil)},
-		"moved":             {k8s: true, r: rep([]device.USBDevice{p}, []device.USBDevice{moved}, nil), want: "moved " + moved.Node()},
-		"switched off":      {k8s: true, r: rep([]device.USBDevice{p}, []device.USBDevice{}, []string{p.Node()})},
-		"unallocated":       {k8s: true, r: rep([]device.USBDevice{p}, []device.USBDevice{at(4)}, []string{"001/099"}), want: "unallocated " + p.Node()},
-		"appeared k8s":      {k8s: true, r: rep(nil, []device.USBDevice{moved}, []string{}), want: "appeared " + moved.Node()},
-		"appeared docker":   {docker: true, printer: true, r: rep(nil, []device.USBDevice{moved}, nil), want: "appeared " + moved.Node()},
-		"docker cached id":  {docker: true, printer: true, idKnown: true, r: rep(nil, []device.USBDevice{moved}, nil)},
-		"docker scanner":    {docker: true, r: rep(nil, []device.USBDevice{moved}, nil)},
-		"docker moved":      {docker: true, printer: true, r: rep([]device.USBDevice{p}, []device.USBDevice{moved}, nil)},
-		"sim never":         {printer: true, r: rep(nil, []device.USBDevice{moved}, nil)},
-		"two of the model":  {k8s: true, r: rep([]device.USBDevice{p}, []device.USBDevice{at(5), at(6)}, nil)},
-		"probe lacks moved": {k8s: true, r: rep([]device.USBDevice{p}, []device.USBDevice{moved}, []string{p.Node()}), want: "moved " + moved.Node()},
-	} {
-		if got := lossKey(tc.k8s, tc.docker, tc.printer, p.Key(), tc.r, tc.idKnown); got != tc.want {
-			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
 }
@@ -227,5 +194,43 @@ func TestWorkloadSet(t *testing.T) {
 	workloadSet(true, nil, fresh, nil, now, &w)
 	if !w.t.Equal(now.Add(pendingWait)) {
 		t.Errorf("deadline %v, want the unlisted report's pendingWait", w.t)
+	}
+}
+
+// The panel queries HostIP; Connect carries the advertise address. Ports come
+// from the report: the PAPPL queue's own port, ipp-usb's range and AirSane's.
+func TestEndpointsLANAndReportPorts(t *testing.T) {
+	cat := catalog.Default()
+	hp := catalog.Fixture("ippusb-mfp").Devices[0]
+	w := workloadIn{
+		obs: device.Observation{HostIP: "10.0.0.2", AdvertiseAddress: "192.168.1.20"},
+		rs: &reportState{r: device.AgentReport{
+			Ports:  device.Ports{IPP: 9001, IPPUSBMin: 61000, IPPUSBMax: 61010, ESCL: 9090},
+			Queues: []device.QueueResult{{ID: "pappl", State: device.QueueOK, PrinterURI: "ipp://127.0.0.1:9005/ipp/print/office"}},
+			Services: []device.DNSSDService{
+				svc(device.ServiceIPP, "default range", device.IPPUSBMinPort, "rp", "ipp/print", "usb_MFG", "HP", "usb_MDL", "OfficeJet Pro 8020 series"),
+				svc(device.ServiceIPP, "HP [USB]", 61000, "rp", "ipp/print", "usb_MFG", "HP", "usb_MDL", "OfficeJet Pro 8020 series"),
+				svc(device.ServiceIPP, "Office", 9005, "rp", "ipp/print/office"),
+				svc(device.ServiceUScan, "LiDE", 9090, "rs", "eSCL/lide", "ty", "CanoScan LiDE 100"),
+			},
+		}},
+	}
+	hp.DeviceID = "MFG:HP;MDL:OfficeJet Pro 8020 series;"
+	e := printerEndpoint(cat, BackendDevices, w, config.Printer{ID: "pappl", Name: "Office"}, device.PrinterSpec{ID: "pappl", Family: "legacy"}, device.USBDevice{})
+	if e.uri != "ipp://10.0.0.2:9005/ipp/print/office" || e.lan != "ipp://192.168.1.20:9005/ipp/print/office" || e.dnssd != "Office" {
+		t.Errorf("PAPPL endpoint %+v", e)
+	}
+	e = printerEndpoint(cat, BackendDevices, w, config.Printer{ID: "hp"}, device.PrinterSpec{ID: "hp", Family: "ipp-usb"}, hp)
+	if e.uri != "ipp://10.0.0.2:61000/ipp/print" || e.lan != "ipp://192.168.1.20:61000/ipp/print" || e.dnssd != "HP [USB]" {
+		t.Errorf("ipp-usb endpoint %+v", e)
+	}
+	lide := device.USBDevice{Product: "CanoScan LiDE 100"}
+	e = scannerEndpoint(cat, BackendDevices, w, config.Scanner{ID: "lide"}, device.ScannerSpec{ID: "lide", Family: "airsane"}, lide, nil)
+	if e.uri != "http://10.0.0.2:9090/eSCL/lide" || e.lan != "http://192.168.1.20:9090/eSCL/lide" || e.dnssd != "LiDE" {
+		t.Errorf("AirSane endpoint %+v", e)
+	}
+	w.obs.AdvertiseAddress = "" // falls back to HostIP
+	if e := printerEndpoint(cat, BackendDevices, w, config.Printer{ID: "pappl", Name: "Office"}, device.PrinterSpec{ID: "pappl", Family: "legacy"}, device.USBDevice{}); e.lan != e.uri {
+		t.Errorf("without an advertise address lan %q, want %q", e.lan, e.uri)
 	}
 }

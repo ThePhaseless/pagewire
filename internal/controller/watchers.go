@@ -147,6 +147,7 @@ func (c *Controller) subscribe(ctx context.Context, uri string, pw PrinterWatche
 			return
 		}
 		slog.Debug("printer refused an IPP subscription; polling until the next try", "uri", uri, "err", err)
+		// shortcut: leaked subscriptions expire on the server's clock with no event; cancelling our own leaked ones (Get-Subscriptions plus Cancel-Subscription) would make it reactive
 		tm := time.NewTimer(c.leaseWait)
 		select {
 		case <-ctx.Done():
@@ -188,6 +189,7 @@ func (c *Controller) poll(ctx context.Context, t watchTarget, w *watcher) {
 		if !reflect.DeepEqual(r, base) {
 			c.poke()
 		}
+		// shortcut: PAPPL refreshes reasons and supplies only inside Get-Printer-Attributes, a hung app sends nothing, and ipp-usb printers get no subscription; a PAPPL patch emitting events for those changes would make it reactive
 		wait := c.pollEvery
 		if err == nil && base.ok {
 			if failing {
@@ -199,6 +201,7 @@ func (c *Controller) poll(ctx context.Context, t watchTarget, w *watcher) {
 				slog.Info("endpoint query failed; retrying", "uri", t.uri, "err", err)
 			}
 			// A failed baseline retries too: the step's own query may fail again.
+			// shortcut: an unreachable endpoint announces nothing when it answers again; only a push from the device would make it reactive
 			wait, backoff, failing = backoff, min(backoff*2, c.pollEvery), failing || err != nil
 		}
 		tm.Reset(wait)

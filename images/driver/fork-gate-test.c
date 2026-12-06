@@ -1,5 +1,5 @@
 // Self-test for pagewire's fork gate (images/driver/patches/pappl-retrofit-fork-gate.patch).
-// Built twice in images/driver/Dockerfile: linked to libpappl-retrofit (gated) and without it.
+// Built twice in images/device/Dockerfile (stage pappl-base): linked to libpappl-retrofit (gated) and without it.
 //
 // Usage: fork-gate-test <case>; the child of fork() takes the lock with a blocking call.
 //   wake      a thread holds a mutex and lets it go when the fork starts waiting

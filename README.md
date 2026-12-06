@@ -1,28 +1,28 @@
 # pagewire
 
-pagewire turns USB printers, scanners and multifunction devices, any number of each, into network printers and scanners that phones, tablets and computers find by themselves, plus a web page for printing and scanning from any browser. It runs on Kubernetes or on a single Docker or Podman host, and drives the OpenPrinting daemons (ipp-usb, PAPPL printer applications, AirSane, Avahi) for you. You describe the devices in one YAML file, or let the setup wizard write it.
+pagewire turns USB printers, scanners and multifunction devices, any number of each, into network printers and scanners that phones, tablets and computers find by themselves, plus a web page for printing and scanning from any browser. It runs on Kubernetes or on Docker or Podman hosts as two containers you deploy yourself, and drives the OpenPrinting daemons (ipp-usb, PAPPL printer applications, AirSane, Avahi) for you. You describe the devices in one YAML file, or let the setup wizard write it.
 
 Clients see IPP printers that driverless (IPP Everywhere) clients can use, and eSCL scanners. These are the protocols that AirPrint and Mopria clients speak. pagewire is not certified by Apple, the Mopria Alliance or the Printer Working Group, and it is not affiliated with them. AirPrint, Mopria and IPP Everywhere are trademarks of their owners (see `NOTICE`).
 
 ## Status
 
-pagewire has no release yet. It has been tested with the simulated backend and, in CI, against real daemons with no printer attached: Avahi, the PostScript PAPPL printer application, AirSane with the SANE `test` backend, and `ippeveprinter`. It has not yet been run with a physical printer, so expect rough edges on real hardware, and please report what you find.
+pagewire has no release yet. It has been tested with the simulated backend and, in CI, with the device container and its real daemons but no printer attached: Avahi, the PostScript PAPPL printer application, AirSane with the SANE `test` backend, and `ippeveprinter`. It has not yet been run with a physical printer, so expect rough edges on real hardware, and please report what you find.
 
-pagewire supports USB printers and multifunction devices that speak IPP over USB, and those that a free driver in its images lists by model: HPLIP, the classic CUPS drivers (SpliX, brlaser, Epson ESC/P-R, ptouch, c2esp, SAG-GDI), the PostScript and Ghostscript (foomatic) drivers, and Gutenprint. Printers that no driver lists by model but that report PostScript or PCL get a generic driver. Scanners work through ipp-usb or through AirSane and the SANE backends Ubuntu ships.
+pagewire supports USB printers and multifunction devices that speak IPP over USB, and those that a free driver in its driver bundles lists by model: HPLIP, the classic CUPS drivers (SpliX, brlaser, Epson ESC/P-R, ptouch, c2esp, SAG-GDI), the PostScript and Ghostscript (foomatic) drivers, and Gutenprint. Printers that no driver lists by model but that report PostScript or PCL get a generic driver. Scanners work through ipp-usb or through AirSane and the SANE backends Ubuntu ships.
 
 ## How it works
 
 | Part | Runs as | What it does |
 |---|---|---|
-| Control plane | Deployment `pagewire`, image `pagewire` | Web UI and REST API on `:8080`, the agent endpoint on `:8081`. Reads `/data/pagewire.yaml`, picks drivers from its catalog and renders the device pods through the Kubernetes API |
-| Device pod | One Deployment per node with USB devices, owned by the control plane: `pagewire-device`, then `pagewire-device-1` to `-3` (at most 4 nodes) | Host network, so mDNS and the IPP and eSCL ports sit on the node's LAN address. Holds dbus, Avahi and the agent, plus one daemon per kind that serves all of that node's devices: ipp-usb, one PAPPL printer application per driver family in use, AirSane |
-| Agent | Sidecar in the device pod, same image as the control plane | Probes USB, sets up one PAPPL print queue per printer over loopback IPP, browses DNS-SD, downloads and checks vendor archives so their licence can be shown, and reports to the control plane when something changes, and at least every 20 s. It opens no port |
-| Device containers (docker backend) | `pagewire-device-*` containers created by the control plane through the Engine API | Same daemons as the device pod, on the host network |
-| Simulated backend | Inside the control plane, outside Kubernetes | In-process virtual printers and scanners, for trying pagewire and for tests |
+| Panel | Image `pagewire`: the Deployment `pagewire` on Kubernetes, the `panel` service with Compose | Web UI and REST API on `:8080`, the agent endpoint on `:8081`. Reads `/data/pagewire.yaml`, picks drivers from its catalog and tells each device container what to run. It uses no Kubernetes API and no Docker socket |
+| Device container | Image `pagewire-device`, one on each machine with USB devices: the DaemonSet `pagewire-device` on Kubernetes, the `device` service with Compose | s6-svscan runs as PID 1 and supervises dbus, Avahi and the agent. The agent adds the daemons the config needs: ipp-usb, one PAPPL printer application per driver family in use, AirSane, and simulated printers |
+| Agent | `/pagewire agent run` in the device container, the same binary as the panel | Probes USB, downloads the driver bundles and vendor files, sets up one PAPPL print queue per printer over loopback IPP, browses DNS-SD, and reports to the panel. Each report waits up to 20 s for a change from the panel. It opens no port |
+| Driver bundles | Images `pagewire-driver-<family>`, pulled by the agent | One printer application and its Ubuntu driver packages per family, unpacked into `/data/drivers` of the device container (see [Drivers and vendor files](#drivers-and-vendor-files-eulas)) |
+| Simulated backend | Inside the panel (`--backend=sim`) | In-process virtual printers and scanners, for trying pagewire and for tests |
 
-pagewire never runs commands itself: it talks IPP, eSCL, D-Bus and the Kubernetes API or the Docker Engine API.
+The panel and the device containers are static: you deploy them, and pagewire never creates, changes or deletes a container or a Kubernetes object. A config change makes a device container start, stop or restart daemons inside itself. pagewire never runs commands either: it talks IPP, eSCL and D-Bus, and drives s6 through its control FIFOs.
 
-pagewire picks the driver by itself, from the printer's IEEE-1284 device ID and an index of every driver the printer applications list. The index is generated from the driver images at build time (`internal/catalog/drivers.tsv.gz`), so it holds no hand-written vendor rules. It leaves out drivers that need `hpijs`, which the images do not ship:
+pagewire picks the driver by itself, from the printer's IEEE-1284 device ID and an index of every driver the printer applications list. The index is generated from the driver bundles at build time (`internal/catalog/drivers.tsv.gz`), so it holds no hand-written vendor rules. It leaves out drivers that need `hpijs`, which the bundles do not ship:
 
 1. A printer that speaks IPP over USB gets ipp-usb, which also handles its scanner. No driver is needed.
 2. Otherwise pagewire looks the printer's maker and model up in the index. When several driver families list it, the order in `driverPriority` in `internal/catalog/catalog.yaml` decides: HPLIP, the classic CUPS drivers, PostScript, Gutenprint, then Ghostscript. Within a family a driver the family recommends wins.
@@ -31,19 +31,25 @@ pagewire picks the driver by itself, from the printer's IEEE-1284 device ID and 
 
 Scanners go through AirSane, which loads the SANE backends listed for the device's USB IDs in a second generated index (`internal/catalog/sane-usb.tsv`), or a default set when the device is not listed. Status shows which step chose the driver, and its name.
 
-You can override all of this per device in the config: a printer's `driver` picks the family (`ps`, `hplip`, `gutenprint`, `ghostscript`, `legacy` or `ipp-usb`), its `driverName` the exact driver name a printer application lists, and a scanner's `backend` picks `ipp-usb` or `airsane`. A family without a `driverName` gets its best match for the printer, else its generic driver, else the application's own automatic choice. A `driverName` with `driver: auto` goes to the first family in `driverPriority` that lists it. pagewire rejects a `driverName` with `driver: ipp-usb` or in simulated mode. A `driverName` the chosen family does not list, such as a typo or a driver an image update dropped, leaves pagewire's own choice running (within the chosen family, if you set one) and the printer degraded until you change it. If a printer application lacks the driver the index picked, because the image and the index come from different package versions, the queue falls back to the application's own automatic choice and the printer shows as degraded. A `driverName` you set never falls back: the queue reports the error instead. To find a name, read the list each driver image carries, for example `docker run --rm ghcr.io/thephaseless/pagewire-driver-legacy:main cat /usr/share/pagewire/drivers.txt`; each line starts with the name. Lines whose device ID has `DRV:Dhpijs` are drivers that need `hpijs`; they are not in the index and cannot be chosen.
+You can override all of this per device in the config: a printer's `driver` picks the family (`ps`, `hplip`, `gutenprint`, `ghostscript`, `legacy` or `ipp-usb`), its `driverName` the exact driver name a printer application lists, and a scanner's `backend` picks `ipp-usb` or `airsane`. A family without a `driverName` gets its best match for the printer, else its generic driver, else the application's own automatic choice. A `driverName` with `driver: auto` goes to the first family in `driverPriority` that lists it. pagewire rejects a `driverName` with `driver: ipp-usb` or in simulated mode. A `driverName` the chosen family does not list, such as a typo or a driver an update dropped, leaves pagewire's own choice running (within the chosen family, if you set one) and the printer degraded until you change it. If a printer application lacks the driver the index picked, because the bundle and the index come from different package versions, the queue falls back to the application's own automatic choice and the printer shows as degraded. A `driverName` you set never falls back: the queue reports the error instead.
+
+To find a name, read the list each driver bundle carries. A bundle is built `FROM scratch` and holds no shell, so copy the file out of it:
+
+```sh
+id=$(docker create ghcr.io/thephaseless/pagewire-driver-legacy:main none)
+docker cp "$id":/usr/share/pagewire/driver-legacy/drivers.txt - | tar -xO
+docker rm "$id"
+```
+
+Each line starts with the name. Lines whose device ID has `DRV:Dhpijs` are drivers that need `hpijs`; they are not in the index and cannot be chosen.
 
 ## Requirements
 
-- Kubernetes 1.33 or newer (the device pod uses native sidecars).
-- A namespace with the `privileged` Pod Security level, because the device pod uses the host network. It mounts no host paths; `deploy/examples/admission-policy.yaml` enforces that.
-- [generic-device-plugin](https://github.com/squat/generic-device-plugin) exposing the printers and scanners as an extended resource, with one group that lists all of them. Its `--domain` and device name must match `PAGEWIRE_USB_RESOURCE`: `--domain=devic.es` with a device named `printer` gives `devic.es/printer`. If they differ, the device pod stays Pending and looks like an unplugged device. Use `count: 8`, because up to eight containers of a device pod request the resource at once. See `deploy/examples/generic-device-plugin.yaml`.
-- Two ReadWriteOnce volumes: one for the config and scans, one for vendor files. The config watcher relies on inotify, which network RWX file systems do not deliver; on a network or FUSE volume pagewire re-reads the config file every 30 s instead. One device pod mounts the vendor-file volume, so it must be mountable on that pod's node: the node with the USB devices, or with several nodes the one whose printer needs or offers a vendor file, else the first node in name order.
-- An auth proxy in front of the web UI (see Security).
-
-This list is for Kubernetes. For a single Docker or Podman host, see [Deploying with Docker or Podman](#deploying-with-docker-or-podman).
-
-`docs/kubernetes.md` walks through each of these: USB passthrough, the device plugin, devices on several nodes, the namespace and admission policy, volumes, ingress, the NetworkPolicy, the image tag and the memory limit.
+- A Linux machine for each group of USB printers and scanners, running Kubernetes, Docker Engine or rootful Podman. The panel can run on any of them, or elsewhere.
+- No other mDNS responder (avahi-daemon) on a machine whose device container uses the host network: two responders on one host make discovery unreliable.
+- Free ports where the device container serves the LAN: 8001 to 8005 (printer applications), 8090 (AirSane) and 60000 to 60009 (ipp-usb), plus 5353/udp for mDNS.
+- An authenticating reverse proxy in front of the web UI (see [Reverse proxy](#reverse-proxy)).
+- Internet access from the device containers to `ghcr.io` for the driver bundles, or a mirror or an offline copy (see [Drivers and vendor files](#drivers-and-vendor-files-eulas)).
 
 ## Quick start (simulated printer)
 
@@ -51,111 +57,139 @@ This list is for Kubernetes. For a single Docker or Podman host, see [Deploying 
 docker compose up
 ```
 
-Compose builds the image from source, which takes several minutes the first time. The container's health check turns healthy about 30 s after it starts.
+Compose builds the panel image from source, which takes several minutes the first time. The container's health check turns healthy about 30 s after it starts.
 
 Open http://127.0.0.1:8080. The setup wizard detects a simulated IPP-over-USB printer, writes the config, and brings up a virtual printer and scanner you can print to and scan from in the browser. Nothing touches real hardware.
 
-Compose is a demo. It runs only the simulated backend. For a real printer, use Kubernetes with generic-device-plugin (see Requirements) or `compose.docker.yaml` (see [Deploying with Docker or Podman](#deploying-with-docker-or-podman)).
+`compose.yaml` is a demo. It runs only the simulated backend. For a real printer, use one of the layouts in `deploy/compose` (see [Deploying with Docker or Podman](#deploying-with-docker-or-podman)) or Kubernetes (see [Deploying on Kubernetes](#deploying-on-kubernetes)).
 
-It publishes port 8080 on 127.0.0.1 only. If you change that to reach it from another machine, also set `PAGEWIRE_ALLOWED_HOSTS` to the host name or IP address you open it with, or to `*`. With the simulated backend pagewire answers only `localhost`, `127.0.0.1` and `[::1]` by default, and any other host gets 421.
+It publishes port 8080 on 127.0.0.1 only. If you change that to reach it from another machine, also set `PAGEWIRE_ALLOWED_HOSTS` to the host name or IP address you open it with, or to `*`. By default pagewire answers only `localhost`, `127.0.0.1` and `[::1]`, and any other host gets 421.
 
 ## Deploying on Kubernetes
 
-`deploy/base` is a kustomize example: namespace `printing`, a service account with a namespaced Role, an optional ClusterRole that lists nodes (needed only for devices on more than one node; see `docs/kubernetes.md`), the control-plane Deployment, a ClusterIP Service, two PVCs and a NetworkPolicy. Adjust it, then:
-
-```sh
-kustomize build deploy/base | kubectl apply -f -
-```
-
-Values to adjust before applying:
-
-- `deploy/base/networkpolicy.yaml`: the ingress controller's namespace (`ingress-controller`) and the node CIDR (`192.0.2.0/24`, a placeholder that matches nothing). Both are marked `# CHANGE ME`.
-- `deploy/base/deployment.yaml`: `PAGEWIRE_USB_RESOURCE` to match your device plugin, and `PAGEWIRE_ALLOWED_HOSTS` with the host name of your ingress (commented out; without it Kubernetes deployments do no Host check).
-- The image tag. Until the first release, `deploy/base/deployment.yaml` and `deploy/base/kustomization.yaml` both use `main`, and the container has `imagePullPolicy: Always` so it pulls each new `main`. After a release, set `newTag: <version>@sha256:<digest>` in `kustomization.yaml` and remove `imagePullPolicy: Always`.
-
-Also:
-
-- GHCR packages may be private after CI first pushes them. Make each `pagewire*` package public in its package settings, or give the cluster a pull secret.
-- Keep the container in `deploy/base/deployment.yaml` named `pagewire` (see Images).
-- Route only port 8080 through your ingress. Port 8081 takes agent reports from the device pods, which run on the host network: allow it from the address the agent's traffic arrives with, on every node with USB devices. Depending on the CNI that is the node's LAN address or its pod-network address; `deploy/base/networkpolicy.yaml` lists both.
-- To lock down the namespace beyond the `privileged` Pod Security level, apply `deploy/examples/admission-policy.yaml` (see `docs/kubernetes.md`).
-
-Open the UI. With no config file the wizard starts, shows what the agent found on USB, and writes the file.
+`deploy/base` holds the panel (namespace `printing`, the Deployment, a ClusterIP Service, the data PVC and a NetworkPolicy), and `deploy/device` the device DaemonSet for the nodes you label `pagewire.thephaseless.github.io/usb=true`. Neither needs a service account or any RBAC. `docs/kubernetes.md` walks through the setup in order: USB passthrough, generic-device-plugin with `/dev/bus/usb` as a directory, the agent token Secret, the values marked `CHANGE ME`, hotplug, Pod Security and the admission policy, volumes, the ingress and allowed hosts, the NetworkPolicy, the Multus and LoadBalancer variants, image tags and the memory limit.
 
 ## Deploying with Docker or Podman
 
-`compose.docker.yaml` runs pagewire on one Linux host with USB printers and scanners, without Kubernetes. The control plane runs with the docker backend and creates the device containers itself through the Docker Engine API: `pagewire-device-probe`, `-dbus`, `-avahi`, `-agent`, then whichever of `-ipp-usb`, one printer application per driver family and `-airsane` the configured devices need (plus `-fetch-blobs` for a vendor file). One set serves every device on the host. They are the containers of the Kubernetes device pod, on the host network, with read-only root file systems, all capabilities dropped and no privilege escalation. None of them is privileged. Two things differ from Kubernetes: more of them run as uid 0 (see Security), and USB access is set up differently. On Kubernetes the device plugin hands every device of its group to each container that requests it. Here each daemon gets only the device nodes of the devices it serves, `/dev/bus/usb/<bus>/<device>`, read-write: ipp-usb its IPP-over-USB devices, each printer application its family's printers, AirSane its scanners. A device that is plugged in again gets a new node, and pagewire recreates the device containers with it, the whole set as in a rollout. A daemon none of whose devices is plugged in is left out, and the others keep running. The probe, which looks at every USB device to find printers and scanners, gets all of `/dev/bus/usb` through a read-only mount and may open any USB device in it. Scratch space for print spools sits on disk (anonymous volumes), not in memory. Config files and the agent token go into named volumes that are recreated on every rollout.
+`deploy/compose` has three layouts for one Linux host with USB printers and scanners. Each runs the panel and one device container in the Compose project `pagewire`; they differ in how the device container meets the LAN (see [Network modes](#network-modes)):
 
-Requirements:
+| File | Device container | Use it when |
+|---|---|---|
+| `compose.host.yaml` | On the host network. Reaches the panel at `http://127.0.0.1:8081`, which the panel publishes on loopback only | The host may serve mDNS and the printer ports itself. The usual choice |
+| `compose.macvlan.yaml` | Its own address on the LAN (`lan0`, macvlan on `PAGEWIRE_LAN_PARENT`, default `eth0`), plus the bridge network `pagewire` to reach the panel | The host runs its own mDNS responder or uses the printer ports. Set a free LAN address and your subnet in the file. Needs Docker Engine 28.1 and Compose 2.36 or newer |
+| `compose.ports.yaml` | On the bridge network `pagewire`, with 8001-8005, 8090 and 60000-60009 published on `PAGEWIRE_PUBLISH_ADDRESS` (default all addresses). mDNS is off | The host network is not an option. Clients add the printers by address. Set `PAGEWIRE_ADVERTISE_ADDRESS` to the host's LAN address |
 
-- A Linux host with the printers and scanners on USB.
-- Docker Engine 20.10 or newer, or rootful Podman 4 or newer with its API socket enabled.
-- Docker Compose 2.24.4 or newer (`compose.docker-proxy.yaml` needs it).
-- No avahi-daemon on the host answering on port 5353. Two mDNS responders on one host make discovery unreliable.
-- Free host ports: 8080 and 8081 (bound to 127.0.0.1 by default), and for the device 8001 to 8005, 8090, 8631 and 60000 to 60009, as on Kubernetes.
+In all three the device container runs as uid 0 with every capability dropped, a read-only root file system and no privilege escalation. It mounts `/dev/bus/usb` read-only and gets read-write access to USB device nodes through the device cgroup rule `c 189:* rw`, so a printer plugged in later works without a restart. `/run` is a 64 MB tmpfs, `/tmp` (print spools) an anonymous volume on disk, and `/data` the volume `device-data`. The panel runs as uid 65532 and keeps its config and scans in the volume `panel-data`.
 
 Start it from a checkout of this repository:
 
 ```sh
-DOCKER_GID=$(stat -c %g /var/run/docker.sock) docker compose -f compose.docker.yaml up -d
+printf %s "$(openssl rand -hex 16)" > deploy/compose/agent-token
+docker network create proxy   # once, unless your reverse proxy's network already exists
+PAGEWIRE_ALLOWED_HOSTS=print.example.com PAGEWIRE_DEVICE_NAME=$(hostname) \
+  docker compose -f deploy/compose/compose.host.yaml up -d
 ```
 
-`DOCKER_GID` is the group that owns the Engine socket. The control plane joins that group so it can use the socket. Then open http://127.0.0.1:8080. With no config file the wizard starts, shows what the agent found on USB, and writes the file. The stack is the Compose project `pagewire-docker`, apart from the demo `compose.yaml`, so neither one's `up` or `down -v` touches the other's containers or data volume.
+- The token file holds the shared agent token, at least 32 characters; it is git-ignored. `PAGEWIRE_TOKEN_FILE` points the layouts at another file.
+- The panel publishes no UI port. Put it on your reverse proxy's network (`PAGEWIRE_PROXY_NETWORK`, default `proxy`, which must exist) and route your host name to `panel:8080`. `PAGEWIRE_ALLOWED_HOSTS` is required and holds that host name.
+- `PAGEWIRE_DEVICE_NAME` names the device container in the UI; use the host name.
+- `PAGEWIRE_IMAGE` and `PAGEWIRE_DEVICE_IMAGE` replace the two images, for example to pin a release by digest (see [Images](#images)).
+- To require the proxy secret, add `PAGEWIRE_PROXY_SECRET` or `PAGEWIRE_PROXY_SECRET_FILE` to the panel's `environment` (see [Reverse proxy](#reverse-proxy)).
 
-The UI listens on 127.0.0.1:8080 only. Put an authenticating proxy in front of it (see Security), or set `PAGEWIRE_LISTEN=:8080` on a trusted LAN. By default pagewire answers only `localhost`, `127.0.0.1`, `[::1]` and the host's IP address, and any other host name gets 421. When you reach it by a host name, set `PAGEWIRE_ALLOWED_HOSTS` to that name. The host IP in that list is read once when the control plane starts; restart it after the address changes, or set `PAGEWIRE_HOST_IP`.
+Then open your host name. With no config file the wizard starts, shows what the device container found on USB, and writes the file.
 
-To require the proxy secret (see Security), set `PAGEWIRE_PROXY_SECRET` in the environment of `docker compose up`. `compose.docker.yaml` passes it, `PAGEWIRE_PROXY_SECRET_FILE` and `PAGEWIRE_PROXY_SECRET_HEADER` to the control plane; for the file, mount it into the container yourself and give its path inside the container.
-
-On Podman, enable the API socket and point Docker Compose at it:
+On Podman, enable the root API socket and point Docker Compose at it:
 
 ```sh
 sudo systemctl enable --now podman.socket
-DOCKER_HOST=unix:///run/podman/podman.sock DOCKER_SOCKET=/run/podman/podman.sock DOCKER_GID=0 \
-  docker compose -f compose.docker.yaml up -d
+DOCKER_HOST=unix:///run/podman/podman.sock docker compose -f deploy/compose/compose.host.yaml up -d
 ```
 
-CI runs this path: the Docker Compose CLI against rootful Podman's socket. `podman compose` also works when its provider is docker-compose. podman-compose (the Python tool) is untested. It does not support `!reset` or `!override`, which `compose.docker-proxy.yaml` needs, and it may handle `userns_mode` and `group_add` differently.
+CI runs the host and ports layouts on Docker and on rootful Podman through its socket. `podman compose` also works when its provider is docker-compose; podman-compose (the Python tool) is untested.
 
-Also:
+### Device containers on other hosts
 
-- Image pinning: set `PAGEWIRE_IMAGE=ghcr.io/thephaseless/pagewire:<version>@sha256:<digest>` and, for the device and driver images, `PAGEWIRE_IMAGE_OVERRIDES` (see Images). The probe, agent and fetch-blobs containers run the image of the control-plane container (named `pagewire`), so they always match its build. Upgrading the control-plane image, or any change to the device images, their config or the agent URL, recreates the device containers once. A control-plane restart with the same image and config keeps them running.
-- The status message "Printer not plugged in or not visible to the device plugin" means, on Docker, that the host has no USB device that can print or scan. The control plane starts nothing until one appears, and checks again when a USB device is plugged in (every 5 s if the kernel's USB events are not available). "waiting for the USB device nodes of <ids>" means pagewire knows which devices to use but cannot find the device nodes of the entries named, for example while one is being plugged in again. A daemon that serves only those devices stays stopped until a node is back; the others keep running.
-- Connect URIs and the printer addresses use the source address of the host's default route, read again each time the control plane checks the device. On a host with several networks, or IPv6 only, set `PAGEWIRE_HOST_IP` to the address clients should use.
-- Vendor files, such as HP's plug-in, go into the `pagewire-blobs` volume, never into an image. The control plane creates the volume when it is missing and never removes it, and a volume of that name you create yourself is used as it is.
-- Memory: the control plane sets its Go memory limit to 80% of its container memory limit (256Mi on Kubernetes), read from the cgroup; `GOMEMLIMIT` overrides it. `compose.docker.yaml` sets no memory limit for the control plane by default, so there is none; add `mem_limit` to get one. The device containers get the same limits as on Kubernetes.
-- Logs: the device containers use the engine's default log driver. Configure log rotation in the daemon (`/etc/docker/daemon.json`).
-
-Stopping and cleaning up: `docker compose down` stops only the control plane. The device containers keep serving the LAN, because the control plane created them, not Compose. To remove everything:
+For USB devices on a second machine, run only the device service there, with the same token and a unique `PAGEWIRE_DEVICE_NAME`:
 
 ```sh
-DOCKER_GID=0 docker compose -f compose.docker.yaml down -v
-docker ps -aq --filter label=io.github.thephaseless.pagewire.managed-by=pagewire | xargs -r docker rm -fv
-docker volume ls -q --filter label=io.github.thephaseless.pagewire.managed-by=pagewire | xargs -r docker volume rm
+docker compose -f deploy/compose/compose.host.yaml up -d device
 ```
 
-With the socket proxy, add `-f compose.docker-proxy.yaml` to the `down` command so it removes the proxy too. The last command also removes the `pagewire-blobs` volume when pagewire created it. `down -v` removes the config and stored scans with the data volume; leave out `-v` to keep them.
-
-### Socket proxy
-
-The Engine socket is root-equivalent: whoever can use it can start a privileged container. `compose.docker-proxy.yaml` adds [socket-proxy](https://github.com/wollomatic/socket-proxy) between the control plane and the socket. The proxy passes only the Engine API calls the docker backend makes (`SECURITY.md` lists them; among them the `/events` stream, which tells pagewire when a device container stops or changes) and refuses bind mounts from any host path other than `/dev/bus/usb`. The control plane then holds neither the socket nor its group. Start the stack with both files:
-
-```sh
-DOCKER_GID=$(stat -c %g /var/run/docker.sock) \
-  docker compose -f compose.docker.yaml -f compose.docker-proxy.yaml up -d
-```
-
-`DOCKER_GID` is now the group the proxy uses to reach the socket. On Podman, set `DOCKER_HOST`, `DOCKER_SOCKET` and `DOCKER_GID=0` as shown above.
-
-The proxy listens on a UNIX socket in a small in-memory volume. Only the proxy and the control plane mount that volume. Do not give the proxy a TCP port instead: the device containers use the host network, so a port on 127.0.0.1 is open to every one of them, including ipp-usb, the printer application and AirSane, which serve the LAN. It is open to every local user as well.
-
-The proxy narrows what a compromised control plane can reach, yet creating containers is one of the calls it allows, so the control plane can still take over the host.
+In an override file, set `PAGEWIRE_PANEL_URL` on it to the panel's agent endpoint as that machine can reach it, for example `https://print-agent.example.com` routed by your reverse proxy to `panel:8081`, and `PAGEWIRE_REACH_ADDRESS` to that machine's LAN address, so the panel can query its printers and scanners. Compose still reads the whole file, so `PAGEWIRE_ALLOWED_HOSTS` must be set to some value there too. Over plain HTTP the token crosses the network in clear; use HTTPS between hosts (see `SECURITY.md`).
 
 ### Limits
 
 - Rootless Docker and rootless Podman are not supported: they cannot open USB device nodes or apply device-cgroup rules.
-- A daemon with `userns-remap` works: the control plane, the socket proxy and every device container set `userns_mode: host`.
-- SELinux hosts need `setsebool -P container_use_devices on` for the USB devices, and `label=disable` (or a policy) for the socket mount.
-- One pagewire installation per host. The container names are fixed, and two installations would want the same host ports.
+- SELinux hosts need `setsebool -P container_use_devices on` for the USB devices.
+- One device container per host. Two would want the same ports, and each would claim every USB device of the host.
+- Logs: the containers use the engine's default log driver. Configure log rotation in the daemon (`/etc/docker/daemon.json`).
+
+Stopping and cleaning up: `docker compose -f deploy/compose/<layout> down` stops both containers. `down -v` also removes the config and stored scans (`panel-data`) and the downloaded drivers and vendor files (`device-data`); leave out `-v` to keep them.
+
+## Network modes
+
+How a device container meets the LAN decides how clients find its printers and scanners, and which addresses pagewire shows. The device container advertises its services by mDNS when `PAGEWIRE_MDNS` is on, and Status shows each printer's and scanner's manual address with the advertise address.
+
+| Mode | Where | mDNS | Advertise address (what LAN clients use) | Reach address (what the panel uses) |
+|---|---|---|---|---|
+| Host network | `compose.host.yaml`; the Kubernetes DaemonSet | On, on the host's interfaces | The source address of the host's default route, or the first IPv4 address of `PAGEWIRE_INTERFACE` | The address the device's reports arrive from |
+| macvlan | `compose.macvlan.yaml` | On, on `lan0` | The container's own LAN address on `lan0` | Its address on the bridge network `pagewire` |
+| Published ports | `compose.ports.yaml` | Off | `PAGEWIRE_ADVERTISE_ADDRESS`, the host's LAN address | Its address on the bridge network `pagewire` |
+| LoadBalancer | `deploy/examples/device-loadbalancer.yaml` | Off | `PAGEWIRE_ADVERTISE_ADDRESS`, the LoadBalancer's IP | The pod's IP |
+| Multus | `deploy/examples/device-multus.yaml` | On, on `net1` | The pod's address on `net1` | The pod's IP |
+
+- `PAGEWIRE_ADVERTISE_ADDRESS` and `PAGEWIRE_REACH_ADDRESS` override the automatic choice in any mode.
+- With mDNS off, clients add the printers and scanners by the addresses on the Status page.
+- The host cannot reach a macvlan address of its own, which is why the macvlan layout also joins the bridge network. Other machines on the LAN can.
+
+## Device container settings
+
+The device container reads these environment variables. Each one is also a flag of `pagewire agent run`: `PAGEWIRE_IPP_PORT` is `--ipp-port`, and so on.
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `PAGEWIRE_PANEL_URL` | required | The panel's agent endpoint, such as `http://panel:8081` |
+| `PAGEWIRE_AGENT_TOKEN` or `PAGEWIRE_AGENT_TOKEN_FILE` | exactly one is required | The shared agent token, at least 32 characters. The file is re-read for every report |
+| `PAGEWIRE_DEVICE_NAME` | the host name | The name of this device container in the UI; unique per installation |
+| `PAGEWIRE_INTERFACE` | none | The interface mDNS and the automatic advertise address use |
+| `PAGEWIRE_ADVERTISE_ADDRESS` | automatic | The IP address LAN clients reach the printers and scanners at |
+| `PAGEWIRE_REACH_ADDRESS` | the reports' source address | The IP address the panel connects to |
+| `PAGEWIRE_USB_RESTART` | `on` | `on` restarts the container once for a USB device it needs but cannot open; `off` only reports it |
+| `PAGEWIRE_MDNS` | `on` | `off` stops Avahi from advertising on the LAN |
+| `PAGEWIRE_IPP_PORT` | `8001` | The first of five consecutive printer-application ports |
+| `PAGEWIRE_IPPUSB_PORTS` | `60000-60009` | The ipp-usb port range, 1 to 100 ports |
+| `PAGEWIRE_ESCL_PORT` | `8090` | AirSane's eSCL port |
+| `PAGEWIRE_DATA_DIR` | `/data` | Driver bundles, vendor files and state |
+| `PAGEWIRE_DRIVER_LOCK` | `/usr/share/pagewire/drivers.lock` | The driver lock (see [Drivers and vendor files](#drivers-and-vendor-files-eulas)) |
+| `PAGEWIRE_DRIVER_REGISTRY` | the lock's (`ghcr.io/thephaseless`) | A registry mirror for the driver bundles |
+| `PAGEWIRE_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+
+An invalid value, or port ranges that overlap, stops the container at start with a message naming the variable.
+
+## Restarts wait for idle
+
+A device container restarts a daemon, or itself, only once the work in progress on it has ended:
+
+- A daemon restarts when what it was started with changes: its settings or config files, the USB device nodes of the devices it serves (a device plugged in again gets a new node), or, for a printer application (`printer-app-<family>`), an installed vendor file. A simulated printer restarts when its name or location changes.
+- The whole container restarts once for a USB device it needs but cannot open (`PAGEWIRE_USB_RESTART`, see "Hotplug" in `docs/kubernetes.md`). With Docker or Podman this is not needed: the bind-mounted `/dev/bus/usb` shows new device nodes, and the cgroup rule allows them.
+
+While a restart is pending:
+
+- The printer applications concerned accept new jobs from the LAN and hold them; they print after the restart.
+- The panel refuses new uploads and scans for the printers and scanners concerned with 503 `device-restarting` ("<name> restarts once the work in progress ends; try again after the restart"). The Print page shows "New jobs wait until the device restarts", or "Restarting soon; printing resumes after the restart", and the Scan page "Restarting soon; scanning resumes after the restart".
+- The Status page shows "Restart pending: <reason>. Waiting for <the jobs and scans still running>." and "It restarts at <time> at the latest."
+
+The device container learns that a PAPPL job ended from the printer application's IPP job events. ipp-usb printers, printers that refuse job subscriptions, simulated printers and scanners send no events, so for them it asks every 10 s (IPP Get-Jobs, eSCL ScannerStatus), and only while a restart is pending. After 30 minutes it restarts anyway.
+
+## Reverse proxy
+
+pagewire has no login. Serve the panel's port 8080 only through a reverse proxy that authenticates every request, for example Traefik or Caddy with Authentik forward auth. When the proxy sets `X-Authentik-Username`, print jobs carry that user name. The Compose layouts and the Kubernetes Service publish no UI port of their own.
+
+- `PAGEWIRE_ALLOWED_HOSTS` is the host name your proxy serves; requests with any other `Host` get 421 (`misdirected-request`), which blocks DNS rebinding.
+- `PAGEWIRE_PROXY_SECRET` (or a file in `PAGEWIRE_PROXY_SECRET_FILE`) is a secret your proxy adds to every request in the header `X-Pagewire-Proxy-Secret` (`PAGEWIRE_PROXY_SECRET_HEADER` renames it). With it set, an `/api/` request without it gets 401, so requests that bypass the proxy fail.
+- Port 8081 is the agent endpoint, not part of the UI. Route it only when device containers on other hosts need it, and preferably over HTTPS.
+
+`docs/kubernetes.md` covers both settings in detail.
 
 ## Configuration
 
@@ -183,7 +217,7 @@ scanners:
   - `usb`: `vendorId`, `productId` and an optional `serial` that select the device. An entry without it takes the first device with that role that no other entry selects, so at most one usb printer and one usb scanner may leave it out. The wizard and Settings always write it.
   - printers: `driver` and `driverName` (see How it works); scanners: `backend`, `auto`, `ipp-usb` or `airsane`.
   - `defaults`: see below.
-- `ignoredDevices`: USB devices, and the roles of each, that the wizard does not offer again ("Don't use"). On Kubernetes this does not hide the device from the daemons; see "Device plugin" in `docs/kubernetes.md`.
+- `ignoredDevices`: USB devices, and the roles of each, that the wizard does not offer again ("Don't use"). This does not hide the device from the daemons in the device container, which see every USB device of their host; see "Device plugin" in `docs/kubernetes.md`.
 - `print.maxUploadMiB`, `scan.retentionDays` and `licenses` apply to the whole installation.
 
 ### Option defaults
@@ -238,10 +272,10 @@ What happens when a value changes:
 | `print.maxUploadMiB` | Applies to the next upload |
 | `scan.retentionDays` | Applies right away: expired scans are deleted when the file is applied, then each scan as it expires; `0` keeps scans forever |
 | A printer's `name` with a PAPPL driver | The queue is deleted and recreated under the new name, which drops jobs still waiting in it |
-| Adding, removing, enabling or disabling a device; `mode`, `usb`, `driver` or `backend`; accepted EULAs; `name` and `location` of a simulated printer | The device pod of that device's node rolls once if the change alters what runs in it |
-| A printer's `driverName` | Within the same driver family, the queue is deleted and recreated with the new driver right away, which drops jobs still waiting in it. When the name belongs to another family, the device pod rolls as for `driver` |
+| Adding, removing, enabling or disabling a device; `mode`, `usb`, `driver` or `backend`; accepted EULAs; `name` and `location` of a simulated printer | The device container of that device's host starts or stops the daemons concerned, downloading a driver bundle or vendor file first when needed. A daemon whose setup changes restarts once its jobs and scans have ended (see [Restarts wait for idle](#restarts-wait-for-idle)). The container itself keeps running |
+| A printer's `driverName` | Within the same driver family, the queue is deleted and recreated with the new driver right away, which drops jobs still waiting in it. When the name belongs to another family, the device container switches printer applications as for `driver` |
 
-The control plane itself never restarts for a config change. An invalid file keeps the last valid config running. The UI shows each error with its line and column and offers to restore the last working settings. While the file is invalid, the upload limit and scan retention follow the last valid config. While it is missing, they follow the defaults.
+The panel itself never restarts for a config change. An invalid file keeps the last valid config running. The UI shows each error with its line and column and offers to restore the last working settings. While the file is invalid, the upload limit and scan retention follow the last valid config. While it is missing, they follow the defaults.
 
 `pagewire validate <file>...` checks files the same way and prints `file:line:col: message`.
 
@@ -255,43 +289,49 @@ When the file cannot be rewritten, for example because its directory is read-onl
 
 ### Server flags
 
-Each flag has an environment variable:
+`pagewire serve` runs the panel. Each flag has an environment variable:
 
 | Flag | Environment | Default |
 |---|---|---|
 | `--listen` | `PAGEWIRE_LISTEN` | `:8080` |
-| `--internal-listen` | `PAGEWIRE_INTERNAL_LISTEN` | `:8081`; ignored with the sim backend, which opens no agent port |
+| `--internal-listen` | `PAGEWIRE_INTERNAL_LISTEN` | `:8081`, the agent endpoint; ignored with the sim backend, which opens no agent port |
 | `--config` | `PAGEWIRE_CONFIG` | `/data/pagewire.yaml` |
 | `--data-dir` | `PAGEWIRE_DATA_DIR` | `/data` (scans in `/data/scans`) |
-| `--backend` | `PAGEWIRE_BACKEND` | `k8s` inside Kubernetes; `docker` inside a container that has `DOCKER_HOST` set or the Engine socket mounted; else `sim` |
+| `--backend` | `PAGEWIRE_BACKEND` | `devices` inside a container or Kubernetes, else `sim` |
 | `--sim-device` | `PAGEWIRE_SIM_DEVICE` | `ippusb-mfp`; any fixture in `internal/catalog/fixtures`, such as `office` (several printers and scanners), or `none` |
 | `--escl-client` | `PAGEWIRE_ESCL_CLIENT` | `mfp`; `xml` selects the fallback client |
 | `--log-level` | `PAGEWIRE_LOG_LEVEL` | `info` |
-| `--k8s-namespace` | `PAGEWIRE_K8S_NAMESPACE` | the service account's namespace |
-| `--k8s-owner` | `PAGEWIRE_K8S_OWNER` | `pagewire` |
-| `--usb-resource` | `PAGEWIRE_USB_RESOURCE` | empty, meaning no USB (simulated mode only) |
-| `--blob-pvc` | `PAGEWIRE_BLOB_PVC` | `pagewire-blobs`; `--blob-pvc=` (empty) runs without a vendor-file volume |
-| `--agent-url` | `PAGEWIRE_AGENT_URL` | `http://pagewire.<namespace>.svc:8081`; docker: `http://<internal host or 127.0.0.1>:<internal port>` |
-| `--docker-host` | `DOCKER_HOST` | the Engine default, `unix:///var/run/docker.sock` |
-| `--docker-container` | `PAGEWIRE_DOCKER_CONTAINER` | `pagewire` |
-| `--host-ip` | `PAGEWIRE_HOST_IP` | docker: the default route's source address |
-| `--image-registry` | `PAGEWIRE_IMAGE_REGISTRY` | `ghcr.io/thephaseless` |
-| `--image-tag` | `PAGEWIRE_IMAGE_TAG` | derived from the version (see Images) |
-| | `PAGEWIRE_IMAGE_OVERRIDES` | empty |
-| `--allowed-hosts` | `PAGEWIRE_ALLOWED_HOSTS` | sim: `localhost,127.0.0.1,[::1]`; docker: those plus the host IP; k8s: no check. `*` turns the check off |
+| `--agent-token-file` | `PAGEWIRE_AGENT_TOKEN_FILE` | empty; read once at start |
+| | `PAGEWIRE_AGENT_TOKEN` | empty; set this or `--agent-token-file`, not both |
+| `--allowed-hosts` | `PAGEWIRE_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]`; `*` turns the check off |
 | `--proxy-secret-header` | `PAGEWIRE_PROXY_SECRET_HEADER` | `X-Pagewire-Proxy-Secret` |
 | `--proxy-secret-file` | `PAGEWIRE_PROXY_SECRET_FILE` | empty |
 | | `PAGEWIRE_PROXY_SECRET` | empty; set this or `--proxy-secret-file`, not both |
 
-An empty environment variable counts as unset, so it falls back to the default. To pass an empty value, such as `--blob-pvc=`, use the flag.
+An empty environment variable counts as unset, so it falls back to the default.
 
-The control plane sets the agent's flags itself when it renders a device pod. `--workload` names the node the pod serves (empty with one device workload). Each print queue in the agent's desired state carries the address of its own printer application.
+With the `devices` backend the panel needs the agent token, at least 32 characters. Without it, it answers every device report with 401, and Status shows the reconcile item `agent-token`: "set PAGEWIRE_AGENT_TOKEN or PAGEWIRE_AGENT_TOKEN_FILE (at least 32 characters) on the panel and every device container".
 
 ## Drivers and vendor files (EULAs)
 
-Everything pagewire needs for printing and scanning is free software and ships in the images. Some HP devices also need HP's proprietary plug-in, which pagewire never ships. HP's licence text is inside the plug-in archive, so pagewire shows it like HP's own installer does:
+Everything pagewire needs for printing and scanning is free software. The device image holds the daemons that every installation needs; the printer applications and their drivers come as one driver bundle per family (`pagewire-driver-ps`, `-hplip`, `-gutenprint`, `-ghostscript`, `-legacy`), which a device container downloads only when the config needs that family:
 
-1. When the device pod starts, the agent downloads the plug-in archive from OpenPrinting's mirror into the vendor-file volume, before you accept anything. It checks HP's detached OpenPGP signature against the key committed in `internal/catalog/keys/` and the sha256 pinned in `internal/catalog/catalog.yaml`. Both must match.
+1. The device image pins each bundle by digest in `/usr/share/pagewire/drivers.lock`, written when CI builds the image, so a device container always runs the bundles built with it.
+2. The agent downloads the bundle from the registry, checks each part against its sha256, keeps the parts in `/data/drivers/oci` (an OCI image layout) and unpacks them into a new `/data/drivers/gen-<n>`. Then it switches `/data/drivers/current` to it and starts the printer application. A layer may be at most 512 MiB, and one family may unpack to at most 4 GiB. A download that receives no data for 2 minutes fails and is retried as below.
+3. When a download fails, the printer stays degraded and the agent tries again after 30 s, doubling up to 30 minutes. "Detect and add devices" in Settings, or "Detect again" in the setup wizard, retries at once; the status message calls this "Check again".
+
+A device image you build yourself pins no bundle: each download fails with "this build pins no driver image for <family>; use a release image or set PAGEWIRE_DRIVER_LOCK". `PAGEWIRE_DRIVER_LOCK` takes a lock file of the same shape, such as the one `test/integration/README.md` writes for a local registry.
+
+Without access to `ghcr.io`:
+
+- Mirror: copy each bundle by digest into your own registry (`oras cp` or `crane copy` keep the digest) under the same repository names, and set `PAGEWIRE_DRIVER_REGISTRY` to the registry and path that replace `ghcr.io/thephaseless`, for example `registry.example.com/pagewire`. The registry must allow anonymous pulls. pagewire uses plain HTTP only for a registry on `localhost` or a loopback address.
+- Offline: read the digests from the lock (`docker run --rm --entrypoint cat ghcr.io/thephaseless/pagewire-device:<tag> /usr/share/pagewire/drivers.lock`), copy each bundle into an OCI layout on a machine with access, for example `oras cp --to-oci-layout ghcr.io/thephaseless/pagewire-driver-hplip@sha256:<digest> ./drivers-oci:hplip`, and copy the contents of `./drivers-oci` into `/data/drivers/oci` of the device container (`docker cp ./drivers-oci/. <container>:/data/drivers/oci/`). The agent finds every part there and downloads nothing.
+
+Expect `/data` to hold about twice the unpacked size of the bundles in use plus their compressed size, because the old and the new generation exist side by side while a bundle is switched. Measured on linux/arm64 for this release: all five bundles come to about 310 MB unpacked and 72 MB compressed, so about 690 MB of `/data`; one hplip printer needs about 250 MB plus HP's plug-in. `docs/kubernetes.md` has the size per bundle.
+
+Some HP devices also need HP's proprietary plug-in, which pagewire never ships. HP's licence text is inside the plug-in archive, so pagewire shows it like HP's own installer does:
+
+1. The agent downloads the plug-in archive from OpenPrinting's mirror into `/data/blobs` of the device container, before you accept anything. It checks HP's detached OpenPGP signature against the key committed in `internal/catalog/keys/` and the sha256 pinned in `internal/catalog/catalog.yaml`. Both must match.
 2. It reads HP's licence text from inside the verified archive. The wizard and Settings show that exact text.
 3. When you accept, the config records the licence id, its version and the sha256 of the text you saw:
 
@@ -303,13 +343,13 @@ Everything pagewire needs for printing and scanning is free software and ships i
          textSha256: <sha256 shown in Settings>
    ```
 
-4. The `fetch-blobs` init container checks the archive again and installs the plug-in only if the licence text inside it still has that sha256. It unpacks it into the vendor-file volume, which the driver and scanner containers mount read-only.
+4. The agent checks the archive again and installs the plug-in only if the licence text inside it still has that sha256. It unpacks it into `/data/blobs`, where HPLIP's paths in the device image point, and restarts the HPLIP printer application once its jobs have ended.
 
 If the text in the archive ever changes, pagewire does not install or use the plug-in, and Settings asks you to read and accept the new text. HP's text is never stored in this repository.
 
-Without internet access from the cluster, the download fails, the licence shows as failed, and the plug-in cannot be accepted. The same happens when pagewire runs without a vendor-file volume (`--blob-pvc=`, see `docs/kubernetes.md`). Status and Settings show each file's state: installed, missing, failed or not available.
+Without internet access, the download fails, the licence shows as failed, and the plug-in cannot be accepted. The agent tries again after 5 minutes, doubling up to 6 hours, and the detect buttons above retry at once. Status and Settings show each file's state: installed, missing, failed or not available.
 
-When HPLIP's driver for the printer needs the plug-in (its name contains `requires-proprietary-plugin`), the plug-in is required: the device stays degraded until you accept HP's licence, and a download that keeps failing holds the device pod in its init phase. For any other device that HPLIP drives, the plug-in is optional, and an optional file never blocks the device pod: if the download fails, the pod starts without it and Status reports the failure. When you override the driver, the plug-in is required only if the driver you chose needs it. Otherwise it stays optional and is still offered for the scanner and firmware.
+When HPLIP's driver for the printer needs the plug-in (its name contains `requires-proprietary-plugin`), the plug-in is required: the device stays degraded and its printer application does not start until you accept HP's licence and the plug-in is installed. For any other device that HPLIP drives, the plug-in is optional, and an optional file never holds a printer back: if the download fails, the printer application starts without it and Status reports the failure. When you override the driver, the plug-in is required only if the driver you chose needs it. Otherwise it stays optional and is still offered for the scanner and firmware.
 
 ## Printing from the web page
 
@@ -337,14 +377,13 @@ A scanned page may be at most 256 MiB, and stored scans may take 1 GiB in total.
 
 ## Security
 
-- The web UI has no login of its own. Put it behind an authenticating reverse proxy (for example Authentik forward auth) and expose it only through that. When the proxy sets `X-Authentik-Username`, print jobs carry that name.
-- `PAGEWIRE_ALLOWED_HOSTS` limits the host names pagewire answers to (421 for others), which blocks DNS rebinding. `PAGEWIRE_PROXY_SECRET` makes the API require a header that only your proxy adds (401 without it), so requests that bypass the proxy fail. `docs/kubernetes.md` explains both.
+- The web UI has no login of its own. Serve it only through an authenticating reverse proxy (see [Reverse proxy](#reverse-proxy)). `PAGEWIRE_ALLOWED_HOSTS` blocks DNS rebinding (421 for other host names), and `PAGEWIRE_PROXY_SECRET` makes the API refuse requests that bypassed the proxy (401).
 - State-changing API calls are refused across origins (Go's `http.CrossOriginProtection`). Pages are served with a strict Content-Security-Policy, `nosniff`, `no-referrer` and same-origin opener and resource policies. API responses and scan downloads are sent with `Cache-Control: no-store`.
-- The agent dials out to the control plane's internal port with a bearer token from a Secret the control plane creates. That connection is plain HTTP inside the cluster. The device pod opens no port of pagewire's own.
-- The control plane's Role names every object it may change, except device pods, which it can only list and delete. The ClusterRole `pagewire-nodes`, which you can leave out with one node, adds only `list` on nodes.
-- On the LAN each device pod serves IPP, eSCL and mDNS on its node's address, like a network printer would. The printer applications' admin pages refuse every client and their IPP admin operations answer only local clients, AirSane serves no web page, and ipp-usb passes only printing and scanning, not the printer's own web console. A web page open in a browser on the LAN can still send print and scan requests to these ports. Treat the LAN as trusted, or restrict these ports on the node.
-- With the docker backend, the control plane can use the Docker Engine API, which is root-equivalent on the host. It only stops or removes containers and volumes labelled `io.github.thephaseless.pagewire.managed-by=pagewire`, and containers only when their names also start with `pagewire-device-`. `compose.docker-proxy.yaml` narrows that access (see Socket proxy). See `SECURITY.md`.
-- Containers drop all capabilities, run with read-only root file systems and no privilege escalation. On Kubernetes the containers that open USB devices (probe, ipp-usb, the printer applications, AirSane) run as uid 0, because device nodes from the device plugin are owned by root. Everything else runs as non-root users. With the docker backend more containers run as uid 0, because Docker has no fsGroup and the containers that write a shared volume need root: the probe in every mode, the agent in probe and usb modes, fetch-blobs, and in usb mode ipp-usb, the printer application and AirSane. dbus, Avahi, and in simulated mode the agent, the simulated printer and AirSane run as non-root users.
+- Each device container dials out to the panel's agent endpoint with the shared token. The panel refuses every report while its token is shorter than 32 characters. Within one host or a cluster network the connection is plain HTTP; between hosts, use HTTPS. The device container opens no port of pagewire's own.
+- The panel needs no Kubernetes permissions and no Docker socket; it cannot start or change a container.
+- On the LAN each device container serves IPP, eSCL and mDNS, like a network printer would: on the host's address with the host network, on its own address with macvlan or Multus, and only the published ports with published ports or a LoadBalancer. The printer applications' admin pages refuse every client and their IPP admin operations answer only local clients, AirSane serves no web page, and ipp-usb passes only printing and scanning, not the printer's own web console. A web page open in a browser on the LAN can still send print and scan requests to these ports. Treat the LAN as trusted, or restrict these ports on the host.
+- The panel runs as uid 65532. The device container runs as uid 0 with every capability dropped, a read-only root file system and no privilege escalation, because USB device nodes are owned by root and its daemons share one container; it is not privileged and mounts no host path except `/dev/bus/usb`, read-only. `SECURITY.md` explains the trade-offs.
+- Driver bundles are pulled by digest and checked part by part; vendor files are checked against a pinned sha256 and the vendor's signature.
 
 Report vulnerabilities as described in `SECURITY.md`.
 
@@ -352,30 +391,22 @@ Report vulnerabilities as described in `SECURITY.md`.
 
 | Image | Contents |
 |---|---|
-| `ghcr.io/thephaseless/pagewire` | The static Go binary with the UI, on distroless. Control plane and agent |
-| `ghcr.io/thephaseless/pagewire-device` | dbus, Avahi, ipp-usb, AirSane, the SANE backends, `ippeveprinter` |
-| `ghcr.io/thephaseless/pagewire-driver-ps`, `-hplip`, `-gutenprint`, `-ghostscript`, `-legacy` | PAPPL with one retrofit printer application and its Ubuntu driver packages. `-legacy` runs pappl-retrofit's `legacy-printer-app` with free classic CUPS drivers (SpliX, brlaser, Epson ESC/P-R, ptouch, c2esp, SAG-GDI) |
+| `ghcr.io/thephaseless/pagewire` | The panel: the static Go binary with the UI, on distroless |
+| `ghcr.io/thephaseless/pagewire-device` | The device container: s6, dbus, Avahi, ipp-usb, AirSane, the SANE backends, PAPPL, CUPS filters and Ghostscript, `ippeveprinter`, and the same Go binary as the agent |
+| `ghcr.io/thephaseless/pagewire-driver-ps`, `-hplip`, `-gutenprint`, `-ghostscript`, `-legacy` | Driver bundles, `FROM scratch`: one retrofit printer application and its Ubuntu driver packages, as the files they add to the device image. `-legacy` holds pappl-retrofit's `legacy-printer-app` with free classic CUPS drivers (SpliX, brlaser, Epson ESC/P-R, ptouch, c2esp, SAG-GDI). They are not run as containers |
 
 All images are built for linux/amd64 and linux/arm64, with SBOM and provenance attestations. Tags:
 
 - `main` follows the main branch. Use it until the first release.
 - `1.2.3`, `1.2` and `1` come from release tags, and `latest` points at the newest release.
 - `sha-<commit>` names the images built from one commit. It is a tag, so pin by digest when you need an exact image.
-- `<tag>-sources` holds the corresponding source of the device and driver images for every published branch and version tag: `main-sources`, `1.2.3-sources`, `1.2-sources`, `1-sources`. The source for `latest` is the newest `<version>-sources`. Each device and driver image names its source image in `/usr/share/pagewire/SOURCES` and in the label `io.github.thephaseless.pagewire.sources`.
+- `<tag>-sources` holds the corresponding source of the device image and the driver bundles for every published branch and version tag: `main-sources`, `1.2.3-sources`, `1.2-sources`, `1-sources`. The source for `latest` is the newest `<version>-sources`. The device image names its source image in `/usr/share/pagewire/SOURCES` and each bundle in `/usr/share/pagewire/driver-<family>/SOURCES`, and both carry the label `io.github.thephaseless.pagewire.sources`.
 
-The control plane picks the device and driver image tags from its own version: a release runs the same release's images, and any other build (`dev`, `main`) runs `main`. `--image-tag` sets the tag directly. Images tagged `main` without a digest get `imagePullPolicy: Always`, so a restarted device pod always pulls the newest `main`. Everything else gets `IfNotPresent`.
-
-The device pod's `probe`, `agent` and `fetch-blobs` containers run exactly the image of the container named `pagewire` in the control plane's Deployment, digest included. Only when no container has that name do they fall back to `<registry>/pagewire:<tag>`.
-
-To pin digests, set `PAGEWIRE_IMAGE_OVERRIDES` to a comma-separated list of `key=image` pairs. Keys: `device`, `driver-ps`, `driver-hplip`, `driver-gutenprint`, `driver-ghostscript`, `driver-legacy`, and `pagewire` (used only when the Deployment has no `pagewire` container). An unknown key stops the server at startup.
-
-```sh
-PAGEWIRE_IMAGE_OVERRIDES=device=ghcr.io/thephaseless/pagewire-device:1.2.3@sha256:...,driver-hplip=ghcr.io/thephaseless/pagewire-driver-hplip:1.2.3@sha256:...
-```
+Use the panel and the device image from the same release: they speak the same agent protocol. The manifests and Compose layouts use `main` with an always-pull policy until the first release. After it, pin both images to `<version>@sha256:<digest>`. The driver bundles need no pinning of their own: the device image pins them.
 
 ## Connecting devices
 
-Phones, tablets and computers on the same network find the printers and scanners by themselves. Each device card on the Status page has these steps too, with that device's actual name and addresses.
+Phones, tablets and computers on the same network find the printers and scanners by themselves when mDNS is on. Each device card on the Status page has these steps too, with that device's actual name and addresses.
 
 - Windows: Settings, Bluetooth & devices, Printers & scanners, Add device, then pick the printer. Windows 11 adds the scanner the same way. If it does not appear, choose Add manually, then "Add a printer using an IP address or hostname", set the device type to IPP Device and paste the printer address from Status.
   - Windows protected print mode: with it on, Windows supports only Mopria-certified printers. pagewire is not certified, so Windows may refuse to add it. To use pagewire from that PC, turn the mode off under Settings, Bluetooth & devices, Printers & scanners, Printer preferences, or print from the web page instead. On a managed PC, Group Policy may keep the mode on.
@@ -387,7 +418,7 @@ The web page shows each job's state live, from sent through printing to complete
 
 ### Tailscale and other VPNs
 
-mDNS does not cross a tailnet, so other devices on the VPN do not discover the printers and scanners. Add it with the manual IPP and eSCL addresses from the Status page, using the node's VPN address.
+mDNS does not cross a tailnet, so other devices on the VPN do not discover the printers and scanners. Add them with the manual IPP and eSCL addresses from the Status page, using the VPN address of the machine that runs the device container.
 
 ## Development
 
@@ -411,30 +442,64 @@ Run it locally with the simulated backend and a live UI build:
 mise x -- go run ./cmd/pagewire serve --backend=sim --data-dir .cache/data --config .cache/data/pagewire.yaml --ui-dir ui/dist
 ```
 
-Images: the device and driver Dockerfiles end with a `sources` stage, so always name the target.
+Images: `images/device/Dockerfile` builds the device image and the driver bundles and ends with a `sources` stage, so always name the target.
 
 ```sh
 docker buildx build --load -t pagewire:dev .
 docker buildx build --load -f images/device/Dockerfile --target device -t pagewire-device:dev .
-docker buildx build --load -f images/driver/Dockerfile --target ps -t pagewire-driver-ps:dev .   # or hplip, gutenprint, ghostscript, legacy
+docker buildx build --load -f images/device/Dockerfile --target driver-ps -t pagewire-driver-ps:dev .   # or driver-hplip, driver-gutenprint, driver-ghostscript, driver-legacy
 ```
 
-The driver and SANE indexes are generated from these images and committed. After a change to the images, regenerate them as `CONTRIBUTING.md` describes; CI fails while they differ.
+A device image built this way pins no driver bundle (see [Drivers and vendor files](#drivers-and-vendor-files-eulas)); `test/integration/README.md` shows how to serve a local bundle from a local registry.
 
-`test/integration/README.md` covers the real-daemon integration test. `CONTRIBUTING.md` explains how to send a change, and `AGENTS.md` lists the project's conventions.
+The driver and SANE indexes are generated from these images and committed. After a change to the images, regenerate them as `CONTRIBUTING.md` describes; CI fails while they differ. After editing the `base` stage or a `<family>-full` package line, build with the `--no-cache-filter` list at the top of `images/device/Dockerfile` (`CONTRIBUTING.md`, "Driver bundles and the cached base", says why).
+
+`test/integration/README.md` covers the device container and Compose layout tests, and `test/k8s-hotplug/README.md` the Kubernetes hotplug check. `CONTRIBUTING.md` explains how to send a change, and `AGENTS.md` lists the project's conventions.
 
 ## Releasing
 
-- A release is a `v*.*.*` tag on `main`, for example `v1.2.3`. CI then publishes every image as `1.2.3`, `1.2`, `1` and `latest`, plus `sha-<commit>`. Every push to `main` publishes `main` and `sha-<commit>`.
-- For every pushed branch and tag, CI also publishes `-sources` images of the device and driver images (`main-sources`, `1.2.3-sources`, `1.2-sources`, `1-sources`). Their package lists come from the amd64 and arm64 images that the same run pushed. The source for `latest` is the newest `<version>-sources`.
+- A release is a `v*.*.*` tag on `main`, for example `v1.2.3`. CI then publishes every image as `1.2.3`, `1.2`, `1` and `latest`, plus `sha-<commit>`. Every push to `main` publishes `main` and `sha-<commit>`. CI pushes the driver bundles first and builds the device image with their digests in its driver lock.
+- For every pushed branch and tag, CI also publishes `-sources` images of the device image and the driver bundles (`main-sources`, `1.2.3-sources`, `1.2-sources`, `1-sources`). Their package lists come from the amd64 and arm64 images that the same run pushed. The source for `latest` is the newest `<version>-sources`.
 - Runs on `renovate/**` branches build and test every image but push neither images nor `-sources` images, also when started by hand.
 - The committed driver and SANE indexes must match what the images produce. The `indexes` CI job checks this; a mismatch fails `ci-ok` and blocks merging, but never stops `main` or a tag from publishing images. On Renovate branches the Indexes workflow regenerates them. An Ubuntu package update can cause a mismatch on any branch with no change in the repository; `CONTRIBUTING.md` describes the fix.
 - Runs triggered by a push are never cancelled, so a run cannot stop between pushing images and pushing their sources. Only pull request runs cancel older runs. If one image fails to build, the other images still get their `-sources` image, and the run fails (`ci-ok`).
 - CI cannot hold `latest` back until the sources job has finished. A failed sources job fails `ci-ok`; fix it and re-run before announcing the release.
 - `sha-<commit>` tags are tags, not digests. Pin digests for exact images.
 - Before tagging, refresh `THIRD_PARTY_NOTICES.md` from the built images (its last section lists the commands).
-- Bumping hplip in `images/driver/Dockerfile` also means bumping the `hplip-plugin` EULA version, the blob version, the blob URL and the blob's `sha256` in `internal/catalog/catalog.yaml`. Check the new plug-in against its `.asc` signature before pinning its sha256.
+- Bumping hplip in `images/device/Dockerfile` (stage `hplip-full`) also means bumping the `hplip-plugin` EULA version, the blob version, the blob URL and the blob's `sha256` in `internal/catalog/catalog.yaml`. Check the new plug-in against its `.asc` signature before pinning its sha256. Build the bump with the `--no-cache-filter` list at the top of that Dockerfile, which starts with `base`: hplip depends on exact versions of `libhpmud0`, `libsane-hpaio` and `libglib2.0-0t64` in `base` (see `CONTRIBUTING.md`, "Driver bundles and the cached base").
 - Repository settings: a branch ruleset on `main` that requires the `ci-ok` check, and a tag ruleset that restricts who can create `v*` tags.
+
+## Migrating from the device-container setup
+
+Earlier versions had the panel create the device containers or pods itself, through the Docker Engine API or the Kubernetes API. The config file stays as it is; only the deployment changes.
+
+Docker or Podman:
+
+1. Stop the old stack: `docker compose -f compose.docker.yaml down` (from a checkout of the old version, with the same `-f compose.docker-proxy.yaml` if you used it).
+2. Remove the device containers and volumes the old panel created:
+
+   ```sh
+   docker ps -aq --filter label=io.github.thephaseless.pagewire.managed-by=pagewire | xargs -r docker rm -fv
+   docker volume ls -q --filter label=io.github.thephaseless.pagewire.managed-by=pagewire | xargs -r docker volume rm
+   ```
+
+   This also removes `pagewire-blobs`; the HP plug-in downloads again once the device container runs, because its EULA is still accepted in the config.
+3. `DOCKER_GID`, the Engine socket mount and `compose.docker-proxy.yaml` are gone; drop them from your scripts.
+4. Create the agent token (see [Deploying with Docker or Podman](#deploying-with-docker-or-podman)).
+5. To keep the config and stored scans, reuse the old data volume as `panel-data` in an override file:
+
+   ```yaml
+   volumes:
+     panel-data:
+       external: true
+       name: pagewire-docker_data
+   ```
+
+6. Start the new layout once the old device containers are gone, so their ports (5353, 8001-8005, 8090, 8631, 60000-60009) are free.
+
+Kubernetes: see "Migrating from the device-pod setup" in `docs/kubernetes.md`.
+
+`PAGEWIRE_USB_RESOURCE`, `PAGEWIRE_K8S_NAMESPACE`, `PAGEWIRE_K8S_OWNER`, `PAGEWIRE_IMAGE_OVERRIDES`, `PAGEWIRE_HOST_IP`, `--agent-url`, `--blob-pvc`, `--image-registry`, `--image-tag`, `--docker-host` and `--docker-container` no longer exist. The panel refuses to start with one of those flags and ignores the variables; remove them.
 
 ## Licence
 

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -20,9 +21,8 @@ import (
 
 // Backend names serve passes as Options.BackendName (the Setup DTO's backend).
 const (
-	BackendK8s    = "k8s"
-	BackendDocker = "docker"
-	BackendSim    = "sim"
+	BackendDevices = "devices"
+	BackendSim     = "sim"
 )
 
 // Status messages the controller shows.
@@ -34,13 +34,11 @@ const (
 	msgNoQueues      = "Device agent not reporting queues"
 	msgStarting      = "Starting the device workload"
 	msgStartingApp   = "Starting the printer application"
-	msgNewDevice     = "Restarting the device workload to read the new device"
-	msgLeftOut       = "Its node is past the limit of 4 nodes with devices, so pagewire does not serve it"
+	msgNewDevice     = "Waiting for the device container to read the new device"
 	msgWaitPrinter   = "Waiting for the printer"
 	msgWaitScanner   = "Waiting for the scanner"
 	msgPodFailed     = "Device pod failed"
 	msgNothingInUse  = "Nothing in use"
-	msgUSBStale      = "The printer's USB connection changed and the device pod still has the old one. pagewire restarted it once; check the device plugin"
 	// msgNoDriver is the degraded message while no printer driver matches the device (rule none).
 	msgNoDriver = "No printer driver matches this device. Choose a driver in Settings."
 	// msgDriverNotListed is the degraded message while driverName names a
@@ -101,8 +99,15 @@ func scannerCaps(c apitypes.ScannerCaps) apitypes.ScannerCaps {
 	return c
 }
 
-// ippUSBPort reports whether port is one ipp-usb listens on.
-func ippUSBPort(port int) bool { return port >= device.IPPUSBMinPort && port <= device.IPPUSBMaxPort }
+// ippUSBPorts is a port filter for the ports ipp-usb listens on: the
+// report's Ports when it names them, else the catalog defaults.
+func ippUSBPorts(r *device.AgentReport) func(int) bool {
+	lo, hi := device.IPPUSBMinPort, device.IPPUSBMaxPort
+	if r != nil && r.Ports.IPPUSBMax > 0 {
+		lo, hi = r.Ports.IPPUSBMin, r.Ports.IPPUSBMax
+	}
+	return func(port int) bool { return port >= lo && port <= hi }
+}
 
 // onPort is a port filter for one port.
 func onPort(port int) func(int) bool { return func(p int) bool { return p == port } }
@@ -176,11 +181,12 @@ func queueResult(r *device.AgentReport, id string) *device.QueueResult {
 	return nil
 }
 
-// endpoint is one entry's matched address: the URI or URL and the DNS-SD
-// instance name it came from ("" none).
+// endpoint is one entry's matched address: the URI or URL the panel reaches
+// it at (HostIP), the one LAN clients use (the advertise address) and the
+// DNS-SD instance name it came from ("" none).
 type endpoint struct {
-	uri, dnssd string
-	ippUSB     bool // served by ipp-usb, which ties up one of the device's few IPP-USB interfaces per request in flight
+	uri, lan, dnssd string
+	ippUSB          bool // served by ipp-usb, which ties up one of the device's few IPP-USB interfaces per request in flight
 }
 
 // workloadIn is what the endpoint and phase rules read of one workload.
@@ -189,6 +195,14 @@ type workloadIn struct {
 	spec *device.Spec
 	obs  device.Observation
 	rs   *reportState // nil: no report since start
+}
+
+// advertise is the address LAN clients reach the workload at.
+func (w workloadIn) advertise() string { return cmp.Or(w.obs.AdvertiseAddress, w.obs.HostIP) }
+
+// service is the endpoint of DNS-SD instance s of workload w.
+func (w workloadIn) service(scheme string, s device.DNSSDService, key string) endpoint {
+	return endpoint{uri: serviceURL(scheme, w.obs.HostIP, s, key), lan: serviceURL(scheme, w.advertise(), s, key), dnssd: s.Name}
 }
 
 func (w workloadIn) report() *device.AgentReport {
@@ -203,7 +217,7 @@ func printerEndpoint(cat *catalog.Catalog, backend string, w workloadIn, p confi
 	fam, _ := cat.Printer(ps.Family)
 	r := w.report()
 	switch {
-	case fam.App != "": // PAPPL: the agent's loopback URI, rewritten to the host IP
+	case fam.App != "": // PAPPL: the agent's loopback URI, rewritten to the host and advertise addresses
 		q := queueResult(r, p.ID)
 		if q == nil || q.PrinterURI == "" || w.obs.HostIP == "" {
 			return endpoint{}
@@ -212,29 +226,35 @@ func printerEndpoint(cat *catalog.Catalog, backend string, w workloadIn, p confi
 		if err != nil || u.Port() == "" {
 			return endpoint{}
 		}
-		e := endpoint{uri: "ipp://" + net.JoinHostPort(w.obs.HostIP, u.Port()) + u.EscapedPath()}
-		s, ok := pick(r.Services, device.ServiceIPP, "rp", onPort(fam.Port), func(s device.DNSSDService) int {
+		e := endpoint{
+			uri: "ipp://" + net.JoinHostPort(w.obs.HostIP, u.Port()) + u.EscapedPath(),
+			lan: "ipp://" + net.JoinHostPort(w.advertise(), u.Port()) + u.EscapedPath(),
+		}
+		port, _ := strconv.Atoi(u.Port())
+		s, ok := pick(r.Services, device.ServiceIPP, "rp", onPort(port), func(s device.DNSSDService) int {
 			if s.Name == p.Name {
 				return 1
 			}
 			return 0
 		})
-		if ok && (s.Name == p.Name || countOn(r.Services, device.ServiceIPP, fam.Port) == 1) {
+		if ok && (s.Name == p.Name || countOn(r.Services, device.ServiceIPP, port) == 1) {
 			e.dnssd = s.Name
 		}
 		return e
 	case backend == BackendSim:
 		for _, e := range w.obs.Endpoints {
 			if e.ID == p.ID {
-				return endpoint{uri: e.PrinterURI}
+				return endpoint{uri: e.PrinterURI, lan: e.PrinterURI}
 			}
 		}
 		return endpoint{}
 	case r == nil || w.obs.HostIP == "":
 		return endpoint{}
 	case fam.ID == "ipp-usb":
-		if s, ok := pick(r.Services, device.ServiceIPP, "rp", ippUSBPort, ippUSBScore(dev)); ok {
-			return endpoint{uri: serviceURL("ipp", w.obs.HostIP, s, "rp"), dnssd: s.Name, ippUSB: true}
+		if s, ok := pick(r.Services, device.ServiceIPP, "rp", ippUSBPorts(r), ippUSBScore(dev)); ok {
+			e := w.service("ipp", s, "rp")
+			e.ippUSB = true
+			return e
 		}
 		return endpoint{}
 	}
@@ -247,7 +267,7 @@ func printerEndpoint(cat *catalog.Catalog, backend string, w workloadIn, p confi
 	if !ok {
 		return endpoint{}
 	}
-	return endpoint{uri: serviceURL("ipp", w.obs.HostIP, s, "rp"), dnssd: s.Name}
+	return w.service("ipp", s, "rp")
 }
 
 func countOn(services []device.DNSSDService, typ string, port int) int {
@@ -268,7 +288,7 @@ func scannerEndpoint(cat *catalog.Catalog, backend string, w workloadIn, sc conf
 	case backend == BackendSim:
 		for _, e := range w.obs.Endpoints {
 			if e.ID == sc.ID {
-				return endpoint{uri: e.ScannerURL}
+				return endpoint{uri: e.ScannerURL, lan: e.ScannerURL}
 			}
 		}
 		return endpoint{}
@@ -279,20 +299,20 @@ func scannerEndpoint(cat *catalog.Catalog, backend string, w workloadIn, sc conf
 		if !ok {
 			return endpoint{}
 		}
-		return endpoint{uri: serviceURL("http", w.obs.HostIP, s, "rs"), dnssd: s.Name}
+		return w.service("http", s, "rs")
 	}
 	switch ss.Family {
 	case "ipp-usb": // ipp-usb serves IPP and eSCL of one device on one port
-		if p, ok := pick(r.Services, device.ServiceIPP, "rp", ippUSBPort, ippUSBScore(dev)); ok && ippUSBScore(dev)(p) > 0 {
+		if p, ok := pick(r.Services, device.ServiceIPP, "rp", ippUSBPorts(r), ippUSBScore(dev)); ok && ippUSBScore(dev)(p) > 0 {
 			if s, ok := pick(r.Services, device.ServiceUScan, "rs", onPort(p.Port), nil); ok {
 				return found(s, true)
 			}
 		}
-		return found(pick(r.Services, device.ServiceUScan, "rs", ippUSBPort, ippUSBScore(dev)))
+		return found(pick(r.Services, device.ServiceUScan, "rs", ippUSBPorts(r), ippUSBScore(dev)))
 	case "sim":
 		// The simulated scanner is the AirSane instance that is none of the
 		// workload's USB scanners.
-		return found(pick(r.Services, device.ServiceUScan, "rs", onPort(scannerPort(cat, ss.Family)), func(s device.DNSSDService) int {
+		return found(pick(r.Services, device.ServiceUScan, "rs", onPort(scannerPort(cat, ss.Family, r)), func(s device.DNSSDService) int {
 			for _, d := range usbAirSane {
 				if tyScore(d)(s) > 0 {
 					return -1
@@ -301,12 +321,17 @@ func scannerEndpoint(cat *catalog.Catalog, backend string, w workloadIn, sc conf
 			return 0
 		}))
 	}
-	return found(pick(r.Services, device.ServiceUScan, "rs", onPort(scannerPort(cat, ss.Family)), tyScore(dev)))
+	return found(pick(r.Services, device.ServiceUScan, "rs", onPort(scannerPort(cat, ss.Family, r)), tyScore(dev)))
 }
 
-// scannerPort is the catalog port of scanner family id, 0 when it has none.
-func scannerPort(cat *catalog.Catalog, id string) int {
+// scannerPort is the port of scanner family id: 0 when the catalog gives it
+// none (ipp-usb), else the report's Ports.ESCL (AirSane) when set, else the
+// catalog port.
+func scannerPort(cat *catalog.Catalog, id string, r *device.AgentReport) int {
 	if i := slices.IndexFunc(cat.Scanners, func(s catalog.Scanner) bool { return s.ID == id }); i >= 0 {
+		if r != nil && r.Ports.ESCL > 0 && cat.Scanners[i].Port > 0 {
+			return r.Ports.ESCL
+		}
 		return cat.Scanners[i].Port
 	}
 	return 0
@@ -329,7 +354,6 @@ type phaseIn struct {
 	bound       bool   // the entry has a device, or is simulated
 	inSpec      bool
 	noDriver    bool // printer rule none
-	leftOut     bool // its node is past the workload cap
 	wait        bool // the control-plane restart wait keeps the old specs
 	unreported  bool // a workload of the set has not reported since start
 	w           workloadIn
@@ -337,7 +361,6 @@ type phaseIn struct {
 	applyErr    string
 	pappl       bool
 	queue       *device.QueueResult
-	stale       bool // a node-change replug key survived its restart
 	degraded    string
 	available   bool
 	waitMessage string
@@ -359,8 +382,6 @@ func entryPhase(in phaseIn) (string, string) {
 		return apitypes.PhaseProbing, msgNotPlugged
 	case in.noDriver:
 		return apitypes.PhaseDegraded, msgNoDriver
-	case in.leftOut:
-		return apitypes.PhaseError, msgLeftOut
 	case !in.inSpec && in.wait:
 		return apitypes.PhaseDeploying, msgWaitingAgent
 	case !in.inSpec:
@@ -385,8 +406,6 @@ func entryPhase(in phaseIn) (string, string) {
 		return apitypes.PhaseDegraded, msgNotReporting
 	case rs == nil:
 		return apitypes.PhaseDeploying, msgWaitingAgent
-	case in.stale:
-		return apitypes.PhaseDegraded, msgUSBStale
 	case in.degraded != "":
 		return apitypes.PhaseDegraded, in.degraded
 	case in.queue != nil && in.queue.State == device.QueueOK && in.queue.Message != "":
@@ -618,7 +637,7 @@ func (c *Controller) observe(ctx context.Context, in snapshot, v view, d desired
 
 	phase := func(p *phaseIn, w string) {
 		p.w, p.wait, p.unreported, p.now, p.wake, p.obsErr = wl(w), d.wait, unreported, in.now, in.wake, obsErr
-		p.applyErr, p.leftOut = applyErr(w), d.leftOut[w]
+		p.applyErr = applyErr(w)
 	}
 	for i, p := range printers {
 		sp := offlinePrinter(p)
@@ -639,8 +658,8 @@ func (c *Controller) observe(ctx context.Context, in snapshot, v view, d desired
 		}
 		e := pEnd[i]
 		sp.URI, sp.Connect.DNSSDName = e.uri, e.dnssd
-		if e.uri != "" {
-			sp.Connect.IPPURIs = []string{e.uri}
+		if e.lan != "" {
+			sp.Connect.IPPURIs = []string{e.lan}
 		}
 		var caps *device.PrinterCaps
 		if e.uri != "" && pq[i].err == nil {
@@ -656,7 +675,7 @@ func (c *Controller) observe(ctx context.Context, in snapshot, v view, d desired
 		pi := phaseIn{
 			enabled: p.Enabled, bound: placed || p.Simulated(), inSpec: inSpec(d.specs[w], p.ID),
 			noDriver: decided && dec.Family == "" && !d.noID[p.ID], pappl: fam.App != "", queue: q, available: sp.Available,
-			waitMessage: msgWaitPrinter, stale: stale(in.loss[p.ID]),
+			waitMessage: msgWaitPrinter,
 		}
 		if !p.Simulated() {
 			pi.usbErr = c.usbUnavailable
@@ -682,7 +701,7 @@ func (c *Controller) observe(ctx context.Context, in snapshot, v view, d desired
 		e := sEnd[i]
 		ss.URL, ss.Connect.DNSSDName = e.uri, e.dnssd
 		if e.uri != "" {
-			ss.Connect.ESCLURLs = []string{e.uri}
+			ss.Connect.ESCLURLs = []string{e.lan}
 			if sq[i].ok {
 				ss.Available, ss.State = true, sq[i].state
 			}
@@ -695,7 +714,7 @@ func (c *Controller) observe(ctx context.Context, in snapshot, v view, d desired
 		}
 		pi := phaseIn{
 			enabled: sc.Enabled, bound: placed || sc.Simulated(), inSpec: inSpec(d.specs[w], sc.ID),
-			available: ss.Available, waitMessage: msgWaitScanner, stale: stale(in.loss[sc.ID]),
+			available: ss.Available, waitMessage: msgWaitScanner,
 		}
 		if !sc.Simulated() {
 			pi.usbErr = c.usbUnavailable
@@ -719,13 +738,16 @@ func (c *Controller) observe(ctx context.Context, in snapshot, v view, d desired
 		w := wl(n)
 		sw := apitypes.StatusWorkload{
 			Node: n, Phase: w.obs.Phase, Mode: apitypes.ModeNone,
-			Advertised: advertised(w.report()), Blobs: []device.BlobStatus{},
+			Advertised: advertised(w.report()), Blobs: []device.BlobStatus{}, Restarts: []apitypes.StatusRestart{},
 		}
 		if w.spec != nil {
 			sw.Mode = w.spec.Mode
 		}
 		if w.rs != nil {
 			sw.Blobs = nonNil(slices.Clone(w.rs.r.Blobs))
+			if !silent(in.now, w.rs.at) { // a silent container's restarts are unknown; its silence shows instead
+				sw.Restarts = restarts(n, w.rs.r.Drains, cfg, d.workloadW, printers, pEnd, scanners, sEnd)
+			}
 		}
 		var isErr bool
 		sw.Message, isErr = workloadMessage(w, obsErr, applyErr(n), in.now)
@@ -812,10 +834,60 @@ func inSpec(s *device.Spec, id string) bool {
 		slices.ContainsFunc(s.Scanners, func(p device.ScannerSpec) bool { return p.ID == id }))
 }
 
-// stale reports whether a node-change replug key held after its restart.
-func stale(st lossState) bool {
-	k := lossKind(st.key)
-	return st.key != "" && st.key == st.restartedKey && (k == "moved" || k == "unallocated")
+// restarts is workload w's StatusWorkload.restarts from its report's
+// Drains. A waiting item with an ID is named after its config entry; one
+// known only by its DNS-SD instance maps to the printer (job, upload) or
+// scanner (scan) of workload w whose endpoint has that instance name, else
+// keeps the instance name with no id. Items with an id are then
+// de-duplicated by kind, id and job.
+func restarts(w string, drains []device.Drain, cfg *config.Config, workloadW map[string]string,
+	printers []config.Printer, pEnd []endpoint, scanners []config.Scanner, sEnd []endpoint,
+) []apitypes.StatusRestart {
+	byService := func(kind, name string) string {
+		if kind == device.ActivityScan {
+			for i, sc := range scanners {
+				if workloadW[sc.ID] == w && sEnd[i].dnssd == name {
+					return sc.ID
+				}
+			}
+			return ""
+		}
+		for i, p := range printers {
+			if workloadW[p.ID] == w && pEnd[i].dnssd == name {
+				return p.ID
+			}
+		}
+		return ""
+	}
+	out := []apitypes.StatusRestart{}
+	for _, d := range drains {
+		r := apitypes.StatusRestart{
+			Scope: d.Scope, Reason: d.Reason, Since: d.Since, Deadline: d.Deadline,
+			Held: nonNil(slices.Clone(d.Held)), Refused: nonNil(slices.Clone(d.Refused)), Scanners: nonNil(slices.Clone(d.Scanners)),
+			Waiting: []apitypes.StatusRestartWait{}, Unfollowed: nonNil(slices.Clone(d.Unfollowed)),
+		}
+		type key struct {
+			kind, id string
+			job      int
+		}
+		seen := map[key]bool{}
+		for _, a := range d.Waiting {
+			id, name := a.ID, a.Service
+			if id == "" {
+				id = byService(a.Kind, a.Service)
+			}
+			if id != "" {
+				name = entryName(cfg, id)
+				if seen[key{a.Kind, id, a.Job}] {
+					continue
+				}
+				seen[key{a.Kind, id, a.Job}] = true
+			}
+			r.Waiting = append(r.Waiting, apitypes.StatusRestartWait{Kind: a.Kind, ID: id, Name: name, Job: a.Job})
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // printerDegraded is a printer's first degraded reason: its driverName not

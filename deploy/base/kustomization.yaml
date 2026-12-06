@@ -7,20 +7,13 @@ labels:
     includeSelectors: true
 resources:
   - namespace.yaml
-  - serviceaccount.yaml
-  - role.yaml
-  - rolebinding.yaml
-  # Optional: only for USB devices on more than one node; remove both to run one
-  # device workload.
-  - clusterrole.yaml
-  - clusterrolebinding.yaml
   - pvc.yaml
   - deployment.yaml
   - service.yaml
   - networkpolicy.yaml
 images:
-  # Use main until the first release, then pin <version>@sha256:<digest>
-  # (and drop imagePullPolicy: Always in deployment.yaml).
-  # The device pod's probe, agent and fetch-blobs containers reuse this exact image string.
+  # Renovate pins the digest after main publishes the image built from this commit.
+  # After the first release, pin <version>@sha256:<digest> (and drop
+  # imagePullPolicy: Always in deployment.yaml).
   - name: ghcr.io/thephaseless/pagewire
-    newTag: main@sha256:cb14cb80feb449637ab32e8b76117e81a4f24a59ee56c4227332a60554ada16c
+    newTag: main

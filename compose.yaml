@@ -1,5 +1,6 @@
-# Development: the control plane with the simulated backend (in-process virtual printer and scanner).
+# Development: the panel with the simulated backend (in-process virtual printer and scanner).
 # docker compose up, then open http://127.0.0.1:8080
+# For real printers and scanners, see the layouts in deploy/compose.
 services:
   pagewire:
     build: .

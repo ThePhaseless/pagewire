@@ -37,7 +37,12 @@ const findBackoff = 30 * time.Second
 // queue is not settled (settledURI), and not again within findBackoff for
 // wants it listed nothing for, unless Client.DeviceChanged reported a USB add
 // since. A settled want is never held back by a sibling.
-func Reconcile(ctx context.Context, c *Client, wants []device.QueueSpec) []device.QueueResult {
+//
+// hold(want.ID) says whether the queue should hold new jobs (a drain is
+// pending); a nil hold never holds. Reconcile sends Hold-New-Jobs or
+// Release-Held-New-Jobs only when the queue's printer-state-reasons differ, so
+// the printer-config-changed event either emits reconciles once and stops.
+func Reconcile(ctx context.Context, c *Client, wants []device.QueueSpec, hold func(id string) bool) []device.QueueResult {
 	out := make([]device.QueueResult, len(wants))
 	printers, err := c.Printers(ctx)
 	if err != nil {
@@ -102,15 +107,16 @@ func Reconcile(ctx context.Context, c *Client, wants []device.QueueSpec) []devic
 
 	for i, w := range wants {
 		if !done[i] {
-			out[i] = reconcileQueue(ctx, c, printers, w, devs[i])
+			out[i] = reconcileQueue(ctx, c, printers, w, devs[i], hold != nil && hold(w.ID))
 		}
 	}
 	return out
 }
 
 // reconcileQueue keeps, recreates or creates the queue named want.Name on dev,
-// touching only queues of that name, then sets its defaults when they differ.
-func reconcileQueue(ctx context.Context, c *Client, printers []Printer, want device.QueueSpec, dev Device) device.QueueResult {
+// touching only queues of that name, then sets its defaults and whether it
+// holds new jobs when they differ.
+func reconcileQueue(ctx context.Context, c *Client, printers []Printer, want device.QueueSpec, dev Device, hold bool) device.QueueResult {
 	var keep *Printer
 	unlisted := lazyUnlisted(ctx, c, want.Driver)
 	// A pinned driver the app does not list is an error; check before deleting
@@ -168,6 +174,15 @@ func reconcileQueue(ctx context.Context, c *Client, printers []Printer, want dev
 
 	r := device.QueueResult{ID: want.ID, State: device.QueueOK, PrinterURI: keep.URI, DeviceURI: dev.URI}
 	r.Warnings, r.Refused = setDefaults(ctx, c, keep, want)
+	if hold != keep.HoldNewJobs {
+		set := c.ReleaseHeldNewJobs
+		if hold {
+			set = c.HoldNewJobs
+		}
+		if err := set(ctx, keep.URI); err != nil {
+			r.Warnings = append(r.Warnings, "Could not change whether the printer holds new jobs: "+err.Error())
+		}
+	}
 	if want.Driver != "auto" && keep.Driver != want.Driver {
 		r.Message = "Driver " + want.Driver + " is not in use: the printer application runs its own driver choice."
 	}

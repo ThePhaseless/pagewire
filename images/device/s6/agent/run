@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# Waits for the bus to be ready; on the 30 s failsafe this exits 1 and s6 starts it again.
+s6-svwait -U -t 30000 /run/service/dbus
+exec /pagewire agent run

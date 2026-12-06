@@ -82,6 +82,10 @@ type Options struct {
 	Events  chan<- apitypes.Scan
 	Now     func() time.Time // default time.Now
 	Context context.Context  // bounds running scans and event sends; default Background
+	// Busy marks the scanner busy while a scan runs: it is called when the
+	// scan starts, and the func it returns when the scan ends, before its
+	// final event. nil: none.
+	Busy func(scannerID string) (done func())
 }
 
 // Service runs one scan at a time, across all scanners, and keeps scans in Dir as
@@ -93,6 +97,7 @@ type Service struct {
 	running string             // id of the running scan, "" when idle
 	stop    context.CancelFunc // cancels the running scan
 	cancel  bool               // Cancel was called for the running scan
+	done    func()             // Options.Busy's release for the running scan, nil none
 	kick    chan struct{}      // buffered(1): wakes RunJanitor for a sweep
 
 	pageLimit, quota int64 // MaxPageBytes and MaxStoredBytes; tests lower them
@@ -232,6 +237,12 @@ func newID() (string, error) {
 
 // run fetches every page, assembles the PDF and records the outcome.
 func (s *Service) run(ctx context.Context, sc Scanner, scan apitypes.Scan) {
+	if s.o.Busy != nil {
+		done := s.o.Busy(scan.Scanner)
+		s.mu.Lock()
+		s.done = done
+		s.mu.Unlock()
+	}
 	s.emit(scan)
 	dir := filepath.Join(s.o.Dir, scan.ID)
 
@@ -359,7 +370,12 @@ func (s *Service) finish(id, state string, err error) {
 	}
 	s.running, s.cancel = "", false
 	s.stop()
+	done := s.done
+	s.done = nil
 	s.mu.Unlock()
+	if done != nil {
+		done()
+	}
 	s.RetentionChanged() // the finished scan may now be the next to expire
 	s.emit(cur)
 }

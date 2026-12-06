@@ -74,6 +74,8 @@ type Printer struct {
 	Driver    string // "auto" when it was created with driver auto
 	Location  string
 	Caps      device.PrinterCaps // the options and current defaults the queue reports
+	// HoldNewJobs is true while printer-state-reasons lists hold-new-jobs.
+	HoldNewJobs bool
 }
 
 // Device is one Find-Devices entry.
@@ -188,7 +190,7 @@ func do(ctx context.Context, uri string, msg *goipp.Message) (*goipp.Message, er
 }
 
 var printerAttrs = append([]string{
-	"printer-id", "printer-name", "printer-uri-supported", AttrDeviceURI, AttrDriver, "printer-location",
+	"printer-id", "printer-name", "printer-uri-supported", AttrDeviceURI, AttrDriver, "printer-location", "printer-state-reasons",
 }, ippcaps.Requested...)
 
 // Printers lists every queue (Get-Printers).
@@ -208,6 +210,7 @@ func (c *Client) Printers(ctx context.Context) ([]Printer, error) {
 		p := Printer{
 			Name: First(a, "printer-name"), DeviceURI: First(a, AttrDeviceURI), Driver: First(a, AttrDriver),
 			Location: First(a, "printer-location"), Caps: ippcaps.Parse(a),
+			HoldNewJobs: slices.Contains(all(a, "printer-state-reasons"), "hold-new-jobs"),
 		}
 		if id := Ints(a, "printer-id"); len(id) > 0 {
 			p.ID = id[0]
@@ -351,6 +354,26 @@ func (c *Client) SetDefaults(ctx context.Context, printerURI string, attrs goipp
 		rest = slices.DeleteFunc(slices.Clone(rest), named)
 	}
 	return rejected, nil
+}
+
+// HoldNewJobs makes the queue at printerURI hold every job created from now
+// on (Hold-New-Jobs); raster streams are refused with not-accepting-jobs.
+// PAPPL answers not-possible when it already holds.
+func (c *Client) HoldNewJobs(ctx context.Context, printerURI string) error {
+	if _, err := do(ctx, printerURI, request(goipp.OpHoldNewJobs, "printer-uri", printerURI)); err != nil {
+		return fmt.Errorf("hold-new-jobs: %w", err)
+	}
+	return nil
+}
+
+// ReleaseHeldNewJobs releases the jobs the queue at printerURI held since
+// HoldNewJobs, except those with a job-hold-until (Release-Held-New-Jobs).
+// PAPPL answers not-possible when it does not hold.
+func (c *Client) ReleaseHeldNewJobs(ctx context.Context, printerURI string) error {
+	if _, err := do(ctx, printerURI, request(goipp.OpReleaseHeldNewJobs, "printer-uri", printerURI)); err != nil {
+		return fmt.Errorf("release-held-new-jobs: %w", err)
+	}
+	return nil
 }
 
 func notFound(err error) bool {

@@ -1,0 +1,14 @@
+# One device container per node labelled pagewire.thephaseless.github.io/usb=true.
+# Apply after deploy/base, the agent token Secret and a device plugin that
+# advertises devic.es/usb (deploy/examples/generic-device-plugin.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: printing
+resources:
+  - daemonset.yaml
+images:
+  # Renovate pins the digest after main publishes the image built from this commit.
+  # After the first release, pin <version>@sha256:<digest> (and drop
+  # imagePullPolicy: Always in daemonset.yaml).
+  - name: ghcr.io/thephaseless/pagewire-device
+    newTag: main

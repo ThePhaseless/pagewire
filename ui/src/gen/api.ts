@@ -402,7 +402,7 @@ export type SetupEULA = z.infer<typeof SetupEULASchema>;
 
 export const SetupSchema = z.strictObject({
   required: z.boolean(),
-  backend: z.enum(["k8s","docker","sim"]),
+  backend: z.enum(["devices","sim"]),
   usbResourceConfigured: z.boolean(),
   devices: z.array(DetectedDeviceSchema),
   eulas: z.array(SetupEULASchema),
@@ -460,6 +460,27 @@ export const StatusScannerSchema = z.strictObject({
 });
 export type StatusScanner = z.infer<typeof StatusScannerSchema>;
 
+export const StatusRestartWaitSchema = z.strictObject({
+  kind: z.enum(["job","upload","scan"]),
+  id: z.string(),
+  name: z.string(),
+  job: z.int(),
+});
+export type StatusRestartWait = z.infer<typeof StatusRestartWaitSchema>;
+
+export const StatusRestartSchema = z.strictObject({
+  scope: z.string(),
+  reason: z.string(),
+  since: z.iso.datetime({ offset: true }),
+  deadline: z.iso.datetime({ offset: true }),
+  held: z.array(z.string()),
+  refused: z.array(z.string()),
+  scanners: z.array(z.string()),
+  waiting: z.array(StatusRestartWaitSchema),
+  unfollowed: z.array(z.string()),
+});
+export type StatusRestart = z.infer<typeof StatusRestartSchema>;
+
 export const StatusWorkloadSchema = z.strictObject({
   node: z.string(),
   phase: z.enum(["absent","pending","running","failed"]),
@@ -467,6 +488,7 @@ export const StatusWorkloadSchema = z.strictObject({
   message: z.string(),
   advertised: z.array(AdvertisedServiceSchema),
   blobs: z.array(BlobStatusSchema),
+  restarts: z.array(StatusRestartSchema),
 });
 export type StatusWorkload = z.infer<typeof StatusWorkloadSchema>;
 
