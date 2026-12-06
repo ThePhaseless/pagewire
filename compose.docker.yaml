@@ -4,7 +4,7 @@
 name: pagewire-docker # apart from the demo stack in compose.yaml
 services:
   pagewire:
-    image: ${PAGEWIRE_IMAGE:-ghcr.io/thephaseless/pagewire:main@sha256:d0291ef253aad16eb86fcfca4c5645ef08a194e1ccfa0590281cf1d26fc02def}
+    image: ${PAGEWIRE_IMAGE:-ghcr.io/thephaseless/pagewire:main@sha256:fa933ba6e476b9700a4b787f3adf612845ab2738172080719454a5cf245e6d7b}
     # --docker-container: the probe, agent and fetch-blobs run this container's image.
     container_name: pagewire
     command: ["serve", "--backend=docker"]
