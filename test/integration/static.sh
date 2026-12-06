@@ -146,7 +146,6 @@ dpid=$(docker inspect -f '{{.State.Pid}}' "$device")
 	sudo cat /proc/$dpid/stack
 	sudo ls -l /proc/$dpid/fd
 	for p in $(sudo pgrep -P $dpid); do echo "child $p wchan=$(sudo cat /proc/$p/wchan) syscall=$(sudo cat /proc/$p/syscall)"; done
-	echo "=== DIAG s6 lines in the device log"; docker logs --timestamps "$device" 2>&1 | grep -E "s6-sv|warning|fatal" | tail -40
 	echo "=== DIAG scandir"; sudo nsenter -t $dpid -m -p ls -la --time-style=full-iso /run/service /run/service/.s6-svscan
 	for sv in avahi agent sim-printer-0; do echo "svstat $sv: $(sudo nsenter -t $dpid -m -p s6-svstat /run/service/$sv 2>&1)"; done
 	command -v strace >/dev/null || sudo apt-get install -y -qq strace >/dev/null 2>&1
@@ -164,6 +163,7 @@ ms=$((($(date +%s%N) - start) / 1000000))
 code=$(docker inspect --format '{{.State.ExitCode}}' "$device")
 echo "device stopped in $ms ms with exit code $code"
 wait
+echo "=== DIAG s6 lines in the device log"; docker logs --timestamps "$device" 2>&1 | grep -E "s6-sv|warning|fatal" | tail -60
 [ "$code" = 0 ] || fail "device exit code $code, want 0"
 [ "$ms" -le 12000 ] || fail "device stop took $ms ms, want 12 s at most"
 echo "static layout $layout: ok"
