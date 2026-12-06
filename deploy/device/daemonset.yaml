@@ -29,8 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: device
-          # Renovate pins the digest after main publishes the image built from this
-          # commit. kustomization.yaml sets the same tag.
+          # kustomization.yaml sets the same tag.
           image: ghcr.io/thephaseless/pagewire-device:main
           # main moves with every push; Always keeps the devices on the panel's build.
           imagePullPolicy: Always

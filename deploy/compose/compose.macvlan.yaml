@@ -19,7 +19,6 @@ name: pagewire
 
 services:
   panel:
-    # Renovate pins the digest after main publishes the image built from this commit.
     image: ${PAGEWIRE_IMAGE:-ghcr.io/thephaseless/pagewire:main}
     pull_policy: always
     user: "65532:65532"
@@ -37,7 +36,6 @@ services:
     restart: unless-stopped
 
   device:
-    # Renovate pins the digest after main publishes the image built from this commit.
     image: ${PAGEWIRE_DEVICE_IMAGE:-ghcr.io/thephaseless/pagewire-device:main}
     pull_policy: always
     networks:

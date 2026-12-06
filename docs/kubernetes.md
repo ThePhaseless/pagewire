@@ -157,7 +157,7 @@ The device container serves IPP, eSCL and mDNS on the node's LAN address, the wa
 
 ## Image tags
 
-Until the first release, `deploy/base` and `deploy/device` both use the tag `main` (in the manifests and in each `kustomization.yaml`), with `imagePullPolicy: Always`, so the panel and the device containers pull each new `main` and speak the same agent protocol. Renovate pins the digest after `main` publishes. After the first release, set `newTag: <version>@sha256:<digest>` in both `kustomization.yaml` files, the panel and the device image from the same release, and drop `imagePullPolicy: Always`.
+Until the first release, `deploy/base` and `deploy/device` both use the tag `main` (in the manifests and in each `kustomization.yaml`), with `imagePullPolicy: Always`, so the panel and the device containers pull each new `main` and speak the same agent protocol. After the first release, set `newTag: <version>@sha256:<digest>` in both `kustomization.yaml` files, the panel and the device image from the same release, and drop `imagePullPolicy: Always`.
 
 GHCR packages may be private after CI first pushes them. Make each `pagewire*` package public in its package settings, or give the cluster a pull secret. The driver bundles (`pagewire-driver-*`) are pulled by the device container itself, anonymously; for a registry mirror or an offline cluster, see "Drivers and vendor files" in the README.
 

@@ -12,7 +12,6 @@ resources:
   - service.yaml
   - networkpolicy.yaml
 images:
-  # Renovate pins the digest after main publishes the image built from this commit.
   # After the first release, pin <version>@sha256:<digest> (and drop
   # imagePullPolicy: Always in deployment.yaml).
   - name: ghcr.io/thephaseless/pagewire

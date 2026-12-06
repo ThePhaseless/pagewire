@@ -7,7 +7,6 @@ namespace: printing
 resources:
   - daemonset.yaml
 images:
-  # Renovate pins the digest after main publishes the image built from this commit.
   # After the first release, pin <version>@sha256:<digest> (and drop
   # imagePullPolicy: Always in daemonset.yaml).
   - name: ghcr.io/thephaseless/pagewire-device
