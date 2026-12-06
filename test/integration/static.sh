@@ -148,22 +148,24 @@ dpid=$(docker inspect -f '{{.State.Pid}}' "$device")
 	for p in $(sudo pgrep -P $dpid); do echo "child $p wchan=$(sudo cat /proc/$p/wchan) syscall=$(sudo cat /proc/$p/syscall)"; done
 	echo "=== DIAG scandir"; sudo nsenter -t $dpid -m -p ls -la --time-style=full-iso /run/service /run/service/.s6-svscan
 	for sv in avahi agent sim-printer-0; do echo "svstat $sv: $(sudo nsenter -t $dpid -m -p s6-svstat /run/service/$sv 2>&1)"; done
-	command -v strace >/dev/null || sudo apt-get install -y -qq strace >/dev/null 2>&1
-	sudo timeout 6 strace -f -tt -p $dpid -o /tmp/svscan.strace &
-	timeout 1 docker wait "$device" >/dev/null 2>&1
 	echo "=== DIAG sending SIGTERM to host pid $dpid ourselves"
 	sudo kill -TERM $dpid
 	timeout 5 docker wait "$device" >/dev/null 2>&1 && echo "=== DIAG exited after our SIGTERM" || echo "=== DIAG still running after our SIGTERM"
 	wait
-	echo "=== DIAG strace"; sudo head -80 /tmp/svscan.strace
 ) &
+if [ "${DOCKER_HOST:-}" != "" ]; then
+	command -v strace >/dev/null || sudo apt-get install -y -qq strace >/dev/null 2>&1
+	sudo timeout 4 strace -f -tt -s 64 -p "$dpid" -o /tmp/svscan-stop.strace &
+	timeout 1 docker wait "$device" >/dev/null 2>&1 || true
+fi
 start=$(date +%s%N)
 docker stop -t 15 "$device"
 ms=$((($(date +%s%N) - start) / 1000000))
 code=$(docker inspect --format '{{.State.ExitCode}}' "$device")
 echo "device stopped in $ms ms with exit code $code"
 wait
-echo "=== DIAG s6 lines in the device log"; docker logs --timestamps "$device" 2>&1 | grep -E "s6-sv|warning|fatal" | tail -60
+echo "=== DIAG strace from the stop"; sudo head -150 /tmp/svscan-stop.strace 2>/dev/null || true
+echo "=== DIAG s6 lines in the device log"; docker logs --timestamps "$device" 2>&1 | grep -E "s6-sv|warning|fatal" | tail -60 || true
 [ "$code" = 0 ] || fail "device exit code $code, want 0"
 [ "$ms" -le 12000 ] || fail "device stop took $ms ms, want 12 s at most"
 echo "static layout $layout: ok"
