@@ -142,10 +142,19 @@ dpid=$(docker inspect -f '{{.State.Pid}}' "$device")
 	sudo pstree -apT $dpid | head -40
 	for p in $(sudo pgrep -P $dpid); do echo "child $p $(sudo cat /proc/$p/comm) $(sudo grep -E 'State|SigPnd|ShdPnd' /proc/$p/status | tr '\n' ' ')"; done
 	sudo journalctl -u podman.service --no-pager --since '-2min' | grep -i -E 'stop|kill|signal|restart|resort|warn|error' | tail -30
+	echo "=== DIAG wchan=$(sudo cat /proc/$dpid/wchan) syscall=$(sudo cat /proc/$dpid/syscall)"
+	sudo cat /proc/$dpid/stack
+	sudo ls -l /proc/$dpid/fd
+	for p in $(sudo pgrep -P $dpid); do echo "child $p wchan=$(sudo cat /proc/$p/wchan) syscall=$(sudo cat /proc/$p/syscall)"; done
+	for sv in avahi agent sim-printer-0; do echo "svstat $sv: $(sudo nsenter -t $dpid -m -p s6-svstat /run/service/$sv 2>&1)"; done
+	command -v strace >/dev/null || sudo apt-get install -y -qq strace >/dev/null 2>&1
+	sudo timeout 6 strace -f -tt -p $dpid -o /tmp/svscan.strace &
+	timeout 1 docker wait "$device" >/dev/null 2>&1
 	echo "=== DIAG sending SIGTERM to host pid $dpid ourselves"
 	sudo kill -TERM $dpid
 	timeout 5 docker wait "$device" >/dev/null 2>&1 && echo "=== DIAG exited after our SIGTERM" || echo "=== DIAG still running after our SIGTERM"
-	sudo journalctl -u podman.service --no-pager --since '-1min' | grep -i -E 'resort|warn|error|stop' | tail -10
+	wait
+	echo "=== DIAG strace"; sudo head -80 /tmp/svscan.strace
 ) &
 start=$(date +%s%N)
 docker stop -t 15 "$device"
