@@ -123,6 +123,7 @@ after=$(pids)
 [ "$after" = "$before" ] || fail "device services restarted with the panel: pids $before, then $after"
 
 since=$(date +%s)
+echo "=== DIAG label before restart: $(sudo cat /proc/$(docker inspect -f '{{.State.Pid}}' "$device")/attr/current 2>&1)"
 docker restart "$device"
 await "the device to start" 60 ' start ' docker events --since "$since" --filter "container=$device" --filter event=start
 phase after-device-restart
@@ -142,6 +143,10 @@ dpid=$(docker inspect -f '{{.State.Pid}}' "$device")
 	sudo pstree -apT $dpid | head -40
 	for p in $(sudo pgrep -P $dpid); do echo "child $p $(sudo cat /proc/$p/comm) $(sudo grep -E 'State|SigPnd|ShdPnd' /proc/$p/status | tr '\n' ' ')"; done
 	sudo journalctl -u podman.service --no-pager --since '-2min' | grep -i -E 'stop|kill|signal|restart|resort|warn|error' | tail -30
+	echo "=== DIAG LSM labels: pid1=$(sudo cat /proc/$dpid/attr/current 2>&1)"
+	for p in $(sudo pgrep -P $dpid); do echo "child $p label=$(sudo cat /proc/$p/attr/current 2>&1)"; done
+	sudo dmesg | grep -i -E 'apparmor|denied' | tail -20
+	sudo aa-status 2>/dev/null | grep -i -E 'container|podman|docker' | head
 	echo "=== DIAG wchan=$(sudo cat /proc/$dpid/wchan) syscall=$(sudo cat /proc/$dpid/syscall)"
 	sudo cat /proc/$dpid/stack
 	sudo ls -l /proc/$dpid/fd
