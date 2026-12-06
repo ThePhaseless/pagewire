@@ -214,11 +214,13 @@ jobs:
         if: matrix.engine == 'podman'
         run: |
           command -v podman || (sudo apt-get update && sudo apt-get install -y --no-install-recommends podman)
-          # Ubuntu's AppArmor crun profile stacks onto containers-default (label
-          # containers-default-<v>//&crun), whose signal rule then matches no peer, so every
-          # signal between container processes is denied and s6-svscan cannot stop its
+          # On Ubuntu, Podman's containers-default AppArmor profile is stacked with crun's
+          # (label containers-default-<v>//&crun) and its signal rule then matches no peer, so
+          # every signal between container processes is denied and s6-svscan cannot stop its
           # services (Launchpad bug 2040483; README, "Deploying with Docker or Podman").
-          if [ -e /etc/apparmor.d/crun ]; then sudo apparmor_parser -R /etc/apparmor.d/crun; fi
+          # Unloading the crun profile does not help; run this host's containers unconfined.
+          sudo mkdir -p /etc/containers
+          printf '[containers]\napparmor_profile = "unconfined"\n' | sudo tee -a /etc/containers/containers.conf >/dev/null
           sudo systemctl start podman.socket
           docker save localhost/pagewire:dev localhost/pagewire-device:dev | sudo podman load
           # Ephemeral runner: compose and the script reach the root socket without sudo.
