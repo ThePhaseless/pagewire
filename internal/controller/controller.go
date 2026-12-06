@@ -1283,9 +1283,9 @@ func (c *Controller) usbAccess(set []string) {
 			continue
 		}
 		item := "usb-access/" + cmp.Or(w, "default")
-		c.setItem(item, false, fmt.Sprintf("%d USB device(s) at %s cannot be opened in device container %s. "+
-			"Docker/Podman: mount /dev/bus/usb and add device_cgroup_rules c 189:* rw. "+
-			"Kubernetes: pass /dev/bus/usb as a directory through the device plugin (see docs/kubernetes.md)",
+		c.setItem(item, false, fmt.Sprintf("%d USB device(s) at %s cannot be opened in device container %s, which runs as uid 65532. "+
+			"Docker/Podman: mount /dev/bus/usb, add device_cgroup_rules c 189:* rw, and give the USB nodes a host group with a udev rule whose gid group_add adds (README). "+
+			"Kubernetes: pass /dev/bus/usb as a directory through the device plugin and set device_ownership_from_security_context = true in containerd or CRI-O on the node (docs/kubernetes.md)",
 			len(rs.r.USBDenied), strings.Join(rs.r.USBDenied, ", "), cmp.Or(w, "default")))
 		failed[item] = true
 	}

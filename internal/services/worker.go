@@ -20,12 +20,14 @@ import (
 	"time"
 
 	"github.com/google/renameio/v2"
+	"golang.org/x/sys/unix"
 
 	"github.com/ThePhaseless/pagewire/internal/catalog"
 	"github.com/ThePhaseless/pagewire/internal/device"
 	"github.com/ThePhaseless/pagewire/internal/drain"
 	"github.com/ThePhaseless/pagewire/internal/drivers"
 	"github.com/ThePhaseless/pagewire/internal/s6"
+	"github.com/ThePhaseless/pagewire/internal/usb"
 )
 
 // Drivers installs driver bundles; *drivers.Store implements it.
@@ -47,6 +49,9 @@ type Options struct {
 	Wake       func()          // agent.Core.Wake: a hold set change re-reconciles every queue
 	Now        func() time.Time
 	After      func(time.Duration) <-chan time.Time // nil: time.After; tests drive driverRetry and blobRetry
+
+	// WatchAttrib is usb.WatchAttrib; tests inject a fake.
+	WatchAttrib func(ctx context.Context, paths []string, changed func(path string)) error
 }
 
 // shortcut: a registry or vendor server that is down announces nothing when it is back; only Check again (Recheck) is an event
@@ -135,6 +140,8 @@ type Worker struct {
 	watchErr      error
 	avahi         bool
 	denied        []string
+	attribPaths   []string           // the denied nodes under an IN_ATTRIB watch
+	attribStop    context.CancelFunc // ends that watch
 	down          []string
 	drains        map[string]*drainRec
 	removing      map[string]bool
@@ -155,6 +162,9 @@ func New(o Options) *Worker {
 	}
 	if o.Open == nil {
 		o.Open = OpenNode
+	}
+	if o.WatchAttrib == nil {
+		o.WatchAttrib = usb.WatchAttrib
 	}
 	w := &Worker{
 		o: o, kick: make(chan struct{}, 1),
@@ -281,6 +291,7 @@ func (w *Worker) pass(ctx context.Context) {
 	// 1. USB access.
 	restart, denied := Check(in.spec, in.attached, cat, w.ledger(), w.o.Open, s.USBRestart)
 	w.denied = denied
+	w.watchDenied(ctx, denied)
 
 	// 2-3. Drivers and blobs, in the background.
 	w.syncDrivers(ctx, papplFamilies(cat, in.spec))
@@ -415,6 +426,41 @@ func (w *Worker) startWatch(ctx context.Context) {
 		slog.Warn("watch the s6 services", "err", err)
 		w.notify()
 	}()
+}
+
+// watchDenied keeps an IN_ATTRIB watch (on their bus directories) for the
+// denied nodes, and none while nothing is denied: host udevd regroups a new
+// node after its uevent, and that chmod or chown sends no uevent of its own.
+// A change re-runs the check; w.mu is held.
+func (w *Worker) watchDenied(ctx context.Context, denied []string) {
+	paths := make([]string, 0, len(denied))
+	for _, n := range denied {
+		paths = append(paths, filepath.Join(usbRoot, n))
+	}
+	if slices.Equal(paths, w.attribPaths) {
+		return
+	}
+	if w.attribStop != nil {
+		w.attribStop()
+		w.attribStop = nil
+	}
+	// A failed watch is not retried until the denied set changes, so it cannot spin.
+	w.attribPaths = paths
+	if len(paths) == 0 {
+		return
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	if err := w.o.WatchAttrib(wctx, paths, func(string) { w.poke() }); err != nil {
+		cancel()
+		// A node gone since the check comes with a uevent of its own.
+		if !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, unix.ENOENT) {
+			slog.Warn("watch the denied USB nodes", "err", err)
+		}
+		return
+	}
+	w.attribStop = cancel
+	// A change between the check and the watch reached no one: check again.
+	w.poke()
 }
 
 // papplFamilies are the spec's PAPPL families in catalog order.

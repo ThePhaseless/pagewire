@@ -33,7 +33,7 @@ var settingVars = []envVar{
 	{"PAGEWIRE_INTERFACE", "", "interface for mDNS and the auto advertise address"},
 	{"PAGEWIRE_ADVERTISE_ADDRESS", "", "IP literal LAN clients reach the device on; empty: auto"},
 	{"PAGEWIRE_REACH_ADDRESS", "", "IP literal the panel connects to; empty: the report's source address"},
-	{"PAGEWIRE_USB_RESTART", "on", "on: restart the container once for a USB device it cannot open; off: only report it"},
+	{"PAGEWIRE_USB_RESTART", "on", "on: restart the container once for a needed USB device missing from it; off: only report it"},
 	{"PAGEWIRE_MDNS", "on", "on or off"},
 	{"PAGEWIRE_IPP_PORT", "8001", "first of 5 consecutive printer-application ports"},
 	{"PAGEWIRE_IPPUSB_PORTS", "60000-60009", "ipp-usb port range"},
@@ -98,7 +98,7 @@ func agentCmd(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return services.Prepare(s, os.Getuid())
+		return services.Prepare(s, os.Getuid(), os.Getgid())
 	case "run":
 		getenv := envFlags(fl, settingVars, runVars)
 		var c agent.Config

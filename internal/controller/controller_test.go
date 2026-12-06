@@ -2331,7 +2331,8 @@ func TestUSBAccessItem(t *testing.T) {
 	}
 	h.reportOn(t, "n1", "office", func(r *device.AgentReport) { r.USBDenied = []string{"001/004", "001/005"} })
 	it, ok := item(h.step())
-	if !ok || it.OK || !strings.HasPrefix(it.Message, "2 USB device(s) at 001/004, 001/005 cannot be opened in device container n1. Docker/Podman:") {
+	if !ok || it.OK || !strings.HasPrefix(it.Message, "2 USB device(s) at 001/004, 001/005 cannot be opened in device container n1, which runs as uid 65532. Docker/Podman:") ||
+		!strings.Contains(it.Message, "group_add") || !strings.Contains(it.Message, "device_ownership_from_security_context") {
 		t.Fatalf("usb-access item %+v", it)
 	}
 	h.reportOn(t, "n1", "office", func(r *device.AgentReport) { r.USBDenied = []string{} })

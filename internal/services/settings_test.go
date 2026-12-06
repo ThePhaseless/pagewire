@@ -110,10 +110,12 @@ func TestPrepare(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := Prepare(s, 1000); err == nil || !strings.Contains(err.Error(), "SECURITY.md") {
-		t.Fatalf("uid 1000: %v", err)
+	for _, id := range [][2]int{{0, 0}, {65532, 0}} {
+		if err := Prepare(s, id[0], id[1]); err == nil || !strings.Contains(err.Error(), "SECURITY.md") {
+			t.Fatalf("uid %d gid %d: %v", id[0], id[1], err)
+		}
 	}
-	if err := Prepare(s, 0); err != nil {
+	if err := Prepare(s, 65532, 65532); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(s.ScanDir)

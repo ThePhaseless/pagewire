@@ -1,6 +1,7 @@
 package usb
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -22,13 +23,40 @@ const nodeEvents = unix.IN_OPEN | unix.IN_CLOSE_WRITE | unix.IN_CLOSE_NOWRITE
 // nothing left running, when inotify or a watch cannot be set up.
 // nodes_other.go returns errors.ErrUnsupported.
 func WatchNodes(ctx context.Context, paths []string, changed func(path string)) error {
+	return watch(ctx, paths, nodeEvents, changed)
+}
+
+// WatchAttrib is WatchNodes for IN_ATTRIB, a change of mode, owner or group
+// such as host udevd applying its rule to a new node. It watches each path's
+// directory, because inotify_add_watch needs read access to its target and a
+// fresh node is root:root 0600 until udevd regroups it; changed gets only the
+// paths asked for.
+func WatchAttrib(ctx context.Context, paths []string, changed func(path string)) error {
+	want := map[string]bool{}
+	dirs := []string{}
+	for _, p := range paths {
+		want[p] = true
+		if d := filepath.Dir(p); !slices.Contains(dirs, d) {
+			dirs = append(dirs, d)
+		}
+	}
+	return watch(ctx, dirs, unix.IN_ATTRIB, func(p string) {
+		if p == "" || want[p] {
+			changed(p)
+		}
+	})
+}
+
+// watch reports the watched path, or for an event on a directory's entry the
+// entry's path.
+func watch(ctx context.Context, paths []string, mask uint32, changed func(path string)) error {
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	if err != nil {
 		return fmt.Errorf("inotify: %w", err)
 	}
 	wds := map[int32]string{}
 	for _, p := range paths {
-		wd, err := unix.InotifyAddWatch(fd, p, nodeEvents)
+		wd, err := unix.InotifyAddWatch(fd, p, mask)
 		if err != nil {
 			_ = unix.Close(fd)
 			return fmt.Errorf("inotify watch %s: %w", p, err)
@@ -55,8 +83,12 @@ func WatchNodes(ctx context.Context, paths []string, changed func(path string)) 
 				switch {
 				case ev.Mask&unix.IN_Q_OVERFLOW != 0:
 					changed("")
-				case ev.Mask&nodeEvents != 0:
+				case ev.Mask&mask != 0:
 					if p, ok := wds[ev.Wd]; ok {
+						if ev.Len > 0 {
+							name := buf[off-int(ev.Len) : off]
+							p = filepath.Join(p, string(bytes.TrimRight(name, "\x00")))
+						}
 						changed(p)
 					}
 				}

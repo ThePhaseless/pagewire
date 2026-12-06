@@ -46,6 +46,58 @@ func TestWatchNodesOpenAndClose(t *testing.T) {
 	expect(b, "close")
 }
 
+// A chmod or chown (host udevd applying its rule) of a node the caller cannot
+// read yet (devtmpfs creates it root:root 0600) is an event.
+func TestWatchAttribChmod(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	dir := t.TempDir()
+	a, other := filepath.Join(dir, "005"), filepath.Join(dir, "006")
+	for _, p := range []string{a, other} {
+		if err := os.WriteFile(p, nil, 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan string, 16)
+	if err := WatchAttrib(ctx, []string{a}, func(p string) { ch <- p }); err != nil {
+		t.Fatal(err)
+	}
+	// A node not asked for is no event.
+	if err := os.Chmod(other, 0o660); err != nil { //nolint:gosec // a temp file
+		t.Fatal(err)
+	}
+	if err := os.Chmod(a, 0o660); err != nil { //nolint:gosec // a temp file
+		t.Fatal(err)
+	}
+	select {
+	case got := <-ch:
+		if got != a {
+			t.Errorf("changed(%q), want %q", got, a)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no changed call after chmod")
+	}
+	f, err := os.Open(a) //nolint:gosec // a temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if err := os.Chmod(a, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-ch:
+		if got != a {
+			t.Errorf("open or close reported: changed(%q), want %q from the second chmod", got, a)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no changed call after the second chmod")
+	}
+}
+
 func TestWatchNodesMissingPath(t *testing.T) {
 	if err := WatchNodes(context.Background(), []string{filepath.Join(t.TempDir(), "gone")}, func(string) {}); err == nil {
 		t.Error("WatchNodes on a missing path = nil, want an error")

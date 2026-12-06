@@ -7,7 +7,6 @@ metadata:
     app.kubernetes.io/name: pagewire-device
   annotations:
     ignore-check.kube-linter.io/host-network: "mDNS/DNS-SD and the IPP and eSCL ports must be on the node's LAN; deploy/examples has Multus and LoadBalancer variants without it."
-    ignore-check.kube-linter.io/run-as-non-root: "The device container runs as uid 0 with no capabilities, no privilege escalation and a read-only root; uid 0 is what lets it open USB nodes (SECURITY.md)."
 spec:
   selector:
     matchLabels:
@@ -45,10 +44,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            # On a USB device it cannot open (plugged in after the container
-            # started), the agent waits for idle and restarts its container so the
-            # device plugin's /dev/bus/usb is expanded again. "off" only reports it;
-            # then delete the pod after plugging in a device.
+            # On a needed USB device missing from the container (plugged in after
+            # it started), the agent waits for idle and restarts its container so
+            # the device plugin's /dev/bus/usb is expanded again. "off" only
+            # reports it; then delete the pod after plugging in a device.
             # - name: PAGEWIRE_USB_RESTART
             #   value: "off"
           resources:
@@ -60,10 +59,12 @@ spec:
               cpu: "2"
               memory: 1536Mi
               devic.es/usb: 1
+          # The runtime gives the device plugin's USB nodes this uid and gid only
+          # with device_ownership_from_security_context = true (docs/kubernetes.md).
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
-            runAsNonRoot: false
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:

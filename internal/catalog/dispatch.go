@@ -34,7 +34,7 @@ func (c *Catalog) Roles(d device.USBDevice) (printer, scanner bool) {
 }
 
 // RestartCandidate says whether d, though bound to no entry yet, is worth a
-// container restart when the container cannot open it: a printer-class
+// container restart when it is missing from the container: a printer-class
 // interface (IPP over USB included) or an entry in the SANE USB index. A bare
 // still-image interface does not count: it also takes in cameras.
 func (c *Catalog) RestartCandidate(d device.USBDevice) bool {

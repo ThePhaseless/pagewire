@@ -15,7 +15,7 @@ pagewire runs as two static workloads that you apply yourself. pagewire never cr
    kubectl label node <node> pagewire.thephaseless.github.io/usb=true
    ```
 
-2. Deploy generic-device-plugin with the directory form (below).
+2. Deploy generic-device-plugin with the directory form, and set `device_ownership_from_security_context` in the container runtime of each USB node (both below).
 3. Create the agent token, at least 32 characters, before either workload starts:
 
    ```sh
@@ -49,11 +49,40 @@ The container runtime expands a directory path into the device nodes under it wh
 
 Every device on the node reaches the device container, including one you told pagewire not to use. "Don't use" in the wizard or Settings only stops pagewire configuring the device; ipp-usb blacklists every device that no config entry binds to it, but AirSane exports every scanner whose SANE backend is loaded. Leave a device you do not want served unplugged, or off the VM.
 
-The device plugin creates the device nodes owned by root, which is why the device container runs as uid 0, with no capabilities (see `SECURITY.md`).
+### USB node ownership
+
+The device container runs as uid and gid 65532, with no capabilities (see `SECURITY.md`). The device plugin's nodes keep their owner from the host (root, mode 0664), so uid 65532 cannot open them, unless the node's container runtime creates them owned by the pod's `runAsUser` and `runAsGroup`. Turn that on in the runtime of every node with USB devices, then restart the runtime there.
+
+containerd 2.x (`version = 3` in `/etc/containerd/config.toml`):
+
+```toml
+[plugins.'io.containerd.cri.v1.runtime']
+  device_ownership_from_security_context = true
+```
+
+containerd 1.x (`version = 2`):
+
+```toml
+[plugins."io.containerd.grpc.v1.cri"]
+  device_ownership_from_security_context = true
+```
+
+CRI-O (`/etc/crio/crio.conf`, or a file in `/etc/crio/crio.conf.d/`):
+
+```toml
+[crio.runtime]
+device_ownership_from_security_context = true
+```
+
+The setting applies to every non-root pod on that node that gets devices, not only to pagewire. Without it, the Status page shows `usb-access/<device name>` for each device at once, with no restart. Check it from the cluster:
+
+```sh
+kubectl -n printing exec ds/pagewire-device -- sh -c 'ls -ln /dev/bus/usb/*/*'   # owner and group: 65532 65532
+```
 
 ### Hotplug: the container restarts itself
 
-When the agent sees a USB device it needs but cannot open (one bound in the config, or a new printer, IPP-over-USB device or scanner the SANE index knows), it ends its own container (s6's `q`, exit 0). The kubelet starts it again in the same pod, and the runtime expands `/dev/bus/usb` again, now with the new node. This happens at most once per device at each USB address; the record is in `/data/state/usb-restarts.json`, and an entry older than 24 hours, or whose node opens again, is dropped. Every new device found in one pass shares one restart. A device still unopenable after its restart shows on the Status page under the reconcile item `usb-access/<device name>`, and pagewire does not restart for it again. A plain still-image device with no SANE backend causes no restart unless the config binds it, because cameras look the same.
+When a USB device the agent needs is missing from its container (one bound in the config, or a new printer, IPP-over-USB device or scanner the SANE index knows, plugged in after the container started), it ends its own container (s6's `q`, exit 0). The kubelet starts it again in the same pod, and the runtime expands `/dev/bus/usb` again, now with the new node. This happens at most once per device at each USB address; the record is in `/data/state/usb-restarts.json`, and an entry older than 24 hours, or whose node opens again, is dropped. Every new device found in one pass shares one restart. A device still unopenable after its restart shows on the Status page under the reconcile item `usb-access/<device name>`, and pagewire does not restart for it again. A device that is present but cannot be opened (no `device_ownership_from_security_context`, see "USB node ownership") causes no restart and shows under `usb-access/<device name>` at once. A plain still-image device with no SANE backend causes no restart unless the config binds it, because cameras look the same.
 
 `test/k8s-hotplug/spike.sh` checks this on a throwaway kind cluster. The recorded run (`test/k8s-hotplug/README.md`, Kubernetes 1.37.0, containerd 2.3.4, generic-device-plugin 0.2.0) passed: a node created after the container started was missing in it, and present and allowed by the device cgroup after a self-restart.
 
@@ -61,11 +90,11 @@ The restart waits for idle first, as every restart the device container starts o
 
 A pod deletion or a node drain is not a self-restart: it is not drained, and it loses jobs still waiting in the queues, as `terminationGracePeriodSeconds: 15` in `deploy/device/daemonset.yaml` says.
 
-To turn the self-restart off, set `PAGEWIRE_USB_RESTART=off` on the device container (commented out in the DaemonSet). It then only reports the device it cannot open; delete the pod after plugging in a device.
+To turn the self-restart off, set `PAGEWIRE_USB_RESTART=off` on the device container (commented out in the DaemonSet). It then only reports a needed USB device missing from the container; delete the pod after plugging in a device.
 
 ## Namespace, Pod Security and admission policy
 
-`deploy/base/namespace.yaml` creates the namespace `printing` with the `privileged` Pod Security level. Only the device DaemonSet needs it, for `hostNetwork: true`, which puts mDNS and the IPP and eSCL ports on the node's LAN address. It mounts no host path and runs no privileged container: it runs as uid 0 with every capability dropped, no privilege escalation, a read-only root file system and the `RuntimeDefault` seccomp profile. With the Multus or LoadBalancer variant (below) no pod uses the host network, and the namespace can use the `baseline` level.
+`deploy/base/namespace.yaml` creates the namespace `printing` with the `privileged` Pod Security level. Only the device DaemonSet needs it, for `hostNetwork: true`, which puts mDNS and the IPP and eSCL ports on the node's LAN address. It mounts no host path and runs no privileged container: it runs as uid 65532 with every capability dropped, no privilege escalation, a read-only root file system and the `RuntimeDefault` seccomp profile. With the Multus or LoadBalancer variant (below) no pod uses the host network, and the namespace can use the `baseline` level.
 
 The `privileged` level allows much more than `hostNetwork`. `deploy/examples/admission-policy.yaml` takes the rest back: a ValidatingAdmissionPolicy, bound to the namespace `printing`, that allows `hostNetwork` only for pods labelled `app.kubernetes.io/name: pagewire-device` and refuses privileged containers, `hostPath` volumes, `hostPID`, `hostIPC`, added capabilities, `allowPrivilegeEscalation: true`, containers that do not drop `ALL` capabilities or lack `readOnlyRootFilesystem`, and `Unconfined` seccomp or AppArmor profiles on the pod or a container. It covers containers, init containers and ephemeral containers, so `kubectl debug` into the namespace needs a `--custom` profile that sets `readOnlyRootFilesystem: true` and drops `ALL` capabilities. It is cluster-scoped, so it is not part of `deploy/base`. Apply it yourself (Kubernetes 1.30 or newer). If you rename the namespace, change the binding's `namespaceSelector` too.
 

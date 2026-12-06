@@ -47,13 +47,24 @@ func TestCheck(t *testing.T) {
 
 	t.Run("several devices share one restart", func(t *testing.T) {
 		l := testLedger(t, &now)
-		restart, denied := Check(spec, all, cat, l, opener(unix.EACCES, "001/005", "001/006", "001/007", "001/008", "001/009"), true)
+		restart, denied := Check(spec, all, cat, l, opener(unix.ENOENT, "001/005", "001/006", "001/007", "001/008", "001/009"), true)
 		var got []string
 		for _, d := range restart {
 			got = append(got, d.Node())
 		}
 		if strings.Join(got, ",") != "001/005,001/006,001/009" || len(denied) != 0 {
 			t.Errorf("restart %v, denied %v", got, denied)
+		}
+	})
+	t.Run("a node it may not open is reported, not restarted", func(t *testing.T) {
+		restart, denied := Check(spec, all, cat, testLedger(t, &now), func(p string) error {
+			if err := opener(unix.EACCES, "001/005")(p); err != nil {
+				return err
+			}
+			return opener(unix.EPERM, "001/009")(p)
+		}, true)
+		if len(restart) != 0 || strings.Join(denied, ",") != "001/005,001/009" {
+			t.Errorf("restart %v, denied %v", restart, denied)
 		}
 	})
 	t.Run("openable devices need nothing", func(t *testing.T) {

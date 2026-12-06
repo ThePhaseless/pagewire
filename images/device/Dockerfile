@@ -58,11 +58,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libusb-1.0-0-dev libavahi-client-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY images/device/patches/ipp-usb-nonroot.patch /tmp/
 RUN git init -q . \
  && git fetch -q --depth 1 https://github.com/OpenPrinting/ipp-usb.git "${IPP_USB_COMMIT}" \
  && git checkout -q FETCH_HEAD \
  && mkdir -p /out/upstream /out/quirks \
  && git archive --prefix="ipp-usb-${IPP_USB_COMMIT}/" -o "/out/upstream/ipp-usb-${IPP_USB_COMMIT}.tar.gz" HEAD \
+ # images/device/patches/ipp-usb-nonroot.patch removes ipp-usb's uid-0 check: the device container runs as uid 65532
+ && git apply /tmp/ipp-usb-nonroot.patch && cp /tmp/ipp-usb-nonroot.patch /out/ \
  && go build -trimpath -mod=vendor -tags nethttpomithttp2 -ldflags "-s -w" -o /out/ipp-usb . \
  && cp ipp-usb-quirks/*.conf /out/quirks/ \
  # The binary links the Go standard library and the vendored goipp, each under its own licence.
@@ -343,8 +346,10 @@ ENV BACKEND_DIR=/usr/lib/cups/backend \
 # The UTC times before and after the apt run name the Ubuntu snapshots
 # (snapshot.ubuntu.com) that hold the image's package versions, for sources-fetch.
 # shortcut: a mirror lagging the publisher can make both times name a newer state; record each suite's InRelease Date if sources-fetch ever names such a line.
-# avahi runs as uid 0 with the other daemons (SECURITY.md): its user is created as AVAHI_UID,
-# so the package keeps it, and mapped to 0 afterwards.
+# avahi runs as uid 65532 with the other daemons (SECURITY.md). avahi-daemon --no-drop-root requires
+# its runtime dir to belong to the avahi user and group, so avahi is created as AVAHI_UID (so the
+# package keeps it) and mapped to NONROOT_UID afterwards. pappl-retrofit runs a CUPS backend as
+# non-root only if group or others may read and execute it; Ubuntu ships usb as 0744.
 RUN mkdir -p /usr/share/pagewire \
  && date -u +%Y%m%dT%H%M%SZ >> /usr/share/pagewire/apt-snapshots.txt \
  && apt-get update \
@@ -358,14 +363,15 @@ RUN mkdir -p /usr/share/pagewire \
  && test "$(id -u messagebus)" = "${MESSAGEBUS_UID}" \
  && test "$(id -u avahi)" = "${AVAHI_UID}" \
  && test -x /usr/lib/cups/backend/usb && test -x /usr/lib/cups/backend/socket && test -x /usr/lib/cups/backend/ipp \
- && sed -i "s/^avahi:x:${AVAHI_UID}:${AVAHI_UID}:/avahi:x:0:0:/" /etc/passwd \
- && sed -i "s/^avahi:x:${AVAHI_UID}:/avahi:x:0:/" /etc/group \
- && find / -xdev -uid "${AVAHI_UID}" -exec chown -h 0:0 {} + \
- && test "$(id -u avahi)" = 0 \
+ && chmod go+rx /usr/lib/cups/backend/usb \
+ && sed -i "s/^avahi:x:${AVAHI_UID}:${AVAHI_UID}:/avahi:x:${NONROOT_UID}:${NONROOT_UID}:/" /etc/passwd \
+ && sed -i "s/^avahi:x:${AVAHI_UID}:/avahi:x:${NONROOT_UID}:/" /etc/group \
+ && find / -xdev -uid "${AVAHI_UID}" -exec chown -h "${NONROOT_UID}:${NONROOT_UID}" {} + \
+ && test "$(id -u avahi)" = "${NONROOT_UID}" \
  && ldconfig
-# After the apt run: the link targets live in /run and /data, which do not exist at build time, and
-# cups ships a directory at /etc/cups/ssl. Editing this RUN reruns the families' apt runs on the
-# cached apt layer above; build with the --no-cache-filter list at the top of this file.
+# After the apt run: the link targets live in /run and /data, which do not exist at build time.
+# Editing this RUN reruns the families' apt runs on the cached apt layer above; build with the
+# --no-cache-filter list at the top of this file.
 # State the daemons write goes to /run/state (kept across container restarts on Kubernetes),
 # spools to /tmp/state, generated configs to /run/pagewire. The HP plug-in paths point into
 # /data/blobs, where the plug-in is installed after the user accepts HP's licence; the image never
@@ -376,7 +382,6 @@ RUN link() { mkdir -p "$(dirname "$2")" && rm -rf "$2" && ln -s "$1" "$2"; } \
       link "/run/state/apps/$a/lib" "/var/lib/$a" && link "/tmp/state/apps/$a/spool" "/var/spool/$a" || exit 1; \
     done \
  && link /run/state/fontconfig /var/cache/fontconfig \
- && link /run/state/cups-ssl /etc/cups/ssl \
  && link /run/pagewire/ipp-usb /etc/ipp-usb \
  && link /run/state/ipp-usb /var/ipp-usb \
  && link /run/state/ipp-usb-log /var/log/ipp-usb \
@@ -384,7 +389,7 @@ RUN link() { mkdir -p "$(dirname "$2")" && rm -rf "$2" && ln -s "$1" "$2"; } \
       link "/data/blobs/hplip-plugin/$p" "/usr/share/hplip/$p" || exit 1; \
     done \
  && link /data/blobs/hplip-plugin/hplip.state /var/lib/hp/hplip.state \
- && mkdir -m 0755 /data
+ && install -d -m 0755 -o "${NONROOT_UID}" -g "${NONROOT_UID}" /data
 # The source packages the sources target downloads as the corresponding source of
 # this image. No later step of the device image installs or removes packages (device-nofarm
 # only replaces libsane1's xerox_mfp file with one built from the same source); each bundle
@@ -840,10 +845,11 @@ FROM drivers-${DRIVERS} AS drivers
 
 # The device image without the driver farm: what the farm's links must not shadow.
 FROM base AS device-nofarm
+ARG NONROOT_UID
 COPY --from=ipp-usb /out/ipp-usb /usr/local/sbin/ipp-usb
 COPY --from=ipp-usb /out/quirks/ /usr/share/ipp-usb/quirks/
 COPY --from=ipp-usb /src/LICENSE /usr/share/licenses/ipp-usb/LICENSE
-COPY --from=ipp-usb /out/LICENSE.go /out/LICENSE.goipp /usr/share/licenses/ipp-usb/
+COPY --from=ipp-usb /out/LICENSE.go /out/LICENSE.goipp /out/ipp-usb-nonroot.patch /usr/share/licenses/ipp-usb/
 # /usr/local/bin stays a real directory (it holds airsaned), so the farm links each printer
 # application in it on its own.
 COPY --from=airsane /out/airsaned /usr/local/bin/airsaned
@@ -873,8 +879,9 @@ RUN d=$(mktemp -d) && mkdir "$d/env" && cd "$d" \
       || { echo "s6 template $t cannot read its env files" >&2; exit 1; }; done \
  && sh -euc 'IFS= read -r N < env/NAME; test "$N" = " Sim printer "; IFS= read -r L < env/LOCATION; test -z "$L"' \
  && cd / && rm -rf "$d"
-# ipp-usb accepts the configuration the agent writes (internal/services ippUSBConf).
-RUN --mount=type=bind,source=internal/services/testdata/ipp-usb.conf,target=/run/pagewire/ipp-usb/ipp-usb.conf /usr/local/sbin/ipp-usb check
+# ipp-usb accepts the configuration the agent writes (internal/services ippUSBConf), as uid 65532:
+# unpatched ipp-usb exits 1 for any uid but 0.
+RUN --mount=type=bind,source=internal/services/testdata/ipp-usb.conf,target=/run/pagewire/ipp-usb/ipp-usb.conf setpriv --reuid="${NONROOT_UID}" --regid="${NONROOT_UID}" --clear-groups /usr/local/sbin/ipp-usb check
 # The driver lock: each family's bundle by the digest CI pushed; empty for DRIVERS=local, whose
 # pulls fail with "this build pins no driver image".
 ARG DRIVER_PS_REF
@@ -896,6 +903,7 @@ RUN --mount=from=device-nofarm,target=/in/root --mount=from=drivers,target=/in/d
 # resolves, each application lists the drivers its bundle was built with, each bundle was cut
 # from a base whose exact-version dependencies match this image's, and the fork gate holds.
 FROM device-nofarm AS farm-check
+ARG NONROOT_UID
 COPY --from=farm /out/ /
 COPY --from=drivers /bundles/ps/ /data/drivers/current/
 COPY --from=drivers /bundles/hplip/ /data/drivers/current/
@@ -907,6 +915,7 @@ RUN find /data/drivers/current -type f | while read -r f; do \
     done \
  && test -x /usr/lib/cups/backend/usb && test -x /usr/lib/cups/backend/socket && test -x /usr/lib/cups/backend/ipp \
  && test -x /usr/lib/cups/backend/hp \
+ && setpriv --reuid="${NONROOT_UID}" --regid="${NONROOT_UID}" --clear-groups sh -c 'for b in usb hp; do test -r "/usr/lib/cups/backend/$b" && test -x "/usr/lib/cups/backend/$b" || { echo "farm-check: CUPS backend $b is not readable and executable by uid 65532 (pappl-retrofit skips it)" >&2; exit 1; }; done' \
  && for a in ps:ps-printer-app hplip:hplip-printer-app gutenprint:gutenprint-printer-app ghostscript:ghostscript-printer-app legacy:legacy-printer-app; do \
       f=${a%%:*} && app=${a#*:} && mkdir -p "/run/state/apps/$app/lib/ppd" \
       && s6-envdir "/usr/share/pagewire/driver-$f/env" "/usr/local/bin/$app" drivers | cmp - "/usr/share/pagewire/driver-$f/drivers.txt" \
@@ -939,8 +948,10 @@ LABEL io.github.thephaseless.pagewire.sources="${SOURCES_REF}"
 LABEL io.github.thephaseless.pagewire.uid.messagebus="${MESSAGEBUS_UID}" \
       io.github.thephaseless.pagewire.uid.avahi="${AVAHI_UID}" \
       io.github.thephaseless.pagewire.uid.nonroot="${NONROOT_UID}"
-# uid 0 with no capabilities is the only mode (SECURITY.md); agent prepare refuses any other uid.
-USER 0:0
+# As non-root, libcups and PAPPL keep TLS credentials in $HOME/.cups/ssl; /run/state survives container restarts.
+ENV HOME=/run/state
+# uid 65532 with no capabilities is the only mode (SECURITY.md); agent prepare refuses any other uid or gid.
+USER ${NONROOT_UID}:${NONROOT_UID}
 ENTRYPOINT ["/usr/local/lib/pagewire/init"]
 EXPOSE 8001-8005 8090 8631 60000-60009 5353/udp
 

@@ -194,13 +194,17 @@ var (
 	stateDirs = []string{"/run/state", "/run/dbus", "/tmp/state"}
 )
 
-// Prepare runs before s6-svscan starts (C3): it refuses any uid but 0, wipes
-// the scandir and the run dir (dynamic services, generated configs and trash
-// left by a crashed agent), keeps /run/state and /tmp/state, and writes the
-// Avahi config and the static services.
-func Prepare(s Settings, uid int) error {
-	if uid != 0 {
-		return fmt.Errorf("the device container runs as uid 0 with no capabilities (SECURITY.md); it runs as uid %d", uid)
+// DeviceID is the uid and gid of every process in the device container (SECURITY.md).
+const DeviceID = 65532
+
+// Prepare runs before s6-svscan starts (C3): it refuses any uid or gid but
+// 65532 (avahi checks its runtime dir against the avahi user, mapped to
+// 65532), wipes the scandir and the run dir (dynamic services, generated
+// configs and trash left by a crashed agent), keeps /run/state and
+// /tmp/state, and writes the Avahi config and the static services.
+func Prepare(s Settings, uid, gid int) error {
+	if uid != DeviceID || gid != DeviceID {
+		return fmt.Errorf("the device container runs as uid %d and gid %d with no capabilities (SECURITY.md); it runs as uid %d, gid %d", DeviceID, DeviceID, uid, gid)
 	}
 	for _, d := range []string{s.ScanDir, s.RunDir} {
 		if err := os.RemoveAll(d); err != nil {

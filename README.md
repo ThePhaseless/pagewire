@@ -79,7 +79,7 @@ It publishes port 8080 on 127.0.0.1 only. If you change that to reach it from an
 | `compose.macvlan.yaml` | Its own address on the LAN (`lan0`, macvlan on `PAGEWIRE_LAN_PARENT`, default `eth0`), plus the bridge network `pagewire` to reach the panel | The host runs its own mDNS responder or uses the printer ports. Set a free LAN address and your subnet in the file. Needs Docker Engine 28.1 and Compose 2.36 or newer |
 | `compose.ports.yaml` | On the bridge network `pagewire`, with 8001-8005, 8090 and 60000-60009 published on `PAGEWIRE_PUBLISH_ADDRESS` (default all addresses). mDNS is off | The host network is not an option. Clients add the printers by address. Set `PAGEWIRE_ADVERTISE_ADDRESS` to the host's LAN address |
 
-In all three the device container runs as uid 0 with every capability dropped, a read-only root file system and no privilege escalation. It mounts `/dev/bus/usb` read-only and gets read-write access to USB device nodes through the device cgroup rule `c 189:* rw`, so a printer plugged in later works without a restart. `/run` is a 64 MB tmpfs, `/tmp` (print spools) an anonymous volume on disk, and `/data` the volume `device-data`. The panel runs as uid 65532 and keeps its config and scans in the volume `panel-data`.
+In all three the device container runs as uid and gid 65532 with every capability dropped, a read-only root file system and no privilege escalation. It mounts `/dev/bus/usb` read-only and reaches the USB device nodes through the device cgroup rule `c 189:* rw` and the host group of the udev rule in [USB access with Docker or Podman](#usb-access-with-docker-or-podman), which `group_add` adds to the container, so a printer plugged in later works without a restart. `/run` is a 64 MB tmpfs with mode 1777 (every process runs as 65532), `/tmp` (print spools) an anonymous volume on disk, and `/data` the volume `device-data`. The panel runs as uid 65532 and keeps its config and scans in the volume `panel-data`.
 
 Start it from a checkout of this repository:
 
@@ -87,12 +87,14 @@ Start it from a checkout of this repository:
 printf %s "$(openssl rand -hex 16)" > deploy/compose/agent-token
 docker network create proxy   # once, unless your reverse proxy's network already exists
 PAGEWIRE_ALLOWED_HOSTS=print.example.com PAGEWIRE_DEVICE_NAME=$(hostname) \
+  PAGEWIRE_USB_GID=$(getent group pagewire-usb | cut -d: -f3) \
   docker compose -f deploy/compose/compose.host.yaml up -d
 ```
 
 - The token file holds the shared agent token, at least 32 characters; it is git-ignored. `PAGEWIRE_TOKEN_FILE` points the layouts at another file.
 - The panel publishes no UI port. Put it on your reverse proxy's network (`PAGEWIRE_PROXY_NETWORK`, default `proxy`, which must exist) and route your host name to `panel:8080`. `PAGEWIRE_ALLOWED_HOSTS` is required and holds that host name.
 - `PAGEWIRE_DEVICE_NAME` names the device container in the UI; use the host name.
+- `PAGEWIRE_USB_GID` is required: the gid of the host group `pagewire-usb` that the udev rule gives the USB device nodes (see [USB access with Docker or Podman](#usb-access-with-docker-or-podman)). Without it Compose stops before starting anything.
 - `PAGEWIRE_IMAGE` and `PAGEWIRE_DEVICE_IMAGE` replace the two images, for example to pin a release by digest (see [Images](#images)).
 - To require the proxy secret, add `PAGEWIRE_PROXY_SECRET` or `PAGEWIRE_PROXY_SECRET_FILE` to the panel's `environment` (see [Reverse proxy](#reverse-proxy)).
 
@@ -107,9 +109,26 @@ DOCKER_HOST=unix:///run/podman/podman.sock docker compose -f deploy/compose/comp
 
 CI runs the host and ports layouts on Docker and on rootful Podman through its socket. `podman compose` also works when its provider is docker-compose; podman-compose (the Python tool) is untested.
 
+### USB access with Docker or Podman
+
+The device container runs as uid 65532, and the host's USB device nodes belong to root (group `lp` for printers on most distributions), so it cannot open them by itself. A udev rule gives every USB device node the host group `pagewire-usb`, and Compose adds that group to the container. Run once on each host with USB devices:
+
+```sh
+sudo groupadd --system pagewire-usb
+echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", GROUP="pagewire-usb"' | sudo tee /etc/udev/rules.d/70-pagewire-usb.rules
+sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb --action=change
+ls -ln /dev/bus/usb/*/*   # group column: the gid of pagewire-usb
+```
+
+- udev keeps its default mode 0664, so the group can read and write the nodes. A device plugged in later gets the group too.
+- The rule covers every USB device on the host, as the cgroup rule `c 189:* rw` does.
+- The rule replaces the group earlier rules give a node. On systemd distributions `50-udev-default.rules` gives printers and IPP-over-USB devices group `lp`, and some distributions give scanners a group of their own. After this rule those nodes belong to `pagewire-usb`, and host users and tools that relied on `lp` (a host CUPS, `hp-toolbox`) lose access unless they join `pagewire-usb`. The file name starts with `70-` so that udev applies it after those rules and its group is the one that sticks.
+- A host that must keep `lp` can grant the group through an ACL instead: replace `GROUP="pagewire-usb"` with `RUN+="/usr/bin/setfacl -m g:pagewire-usb:rw $env{DEVNAME}"` (it needs the `acl` package). pagewire does not test this variant; `getfacl` on a node shows whether it applied.
+- Pass the group's gid as `PAGEWIRE_USB_GID=$(getent group pagewire-usb | cut -d: -f3)` in the start command. Group names differ between hosts, so Compose takes the number.
+
 ### Device containers on other hosts
 
-For USB devices on a second machine, run only the device service there, with the same token and a unique `PAGEWIRE_DEVICE_NAME`:
+For USB devices on a second machine, set up the udev rule there too (see [USB access with Docker or Podman](#usb-access-with-docker-or-podman)), and run only the device service, with the same token, that machine's `PAGEWIRE_USB_GID` and a unique `PAGEWIRE_DEVICE_NAME`:
 
 ```sh
 docker compose -f deploy/compose/compose.host.yaml up -d device
@@ -154,7 +173,7 @@ The device container reads these environment variables. Each one is also a flag 
 | `PAGEWIRE_INTERFACE` | none | The interface mDNS and the automatic advertise address use |
 | `PAGEWIRE_ADVERTISE_ADDRESS` | automatic | The IP address LAN clients reach the printers and scanners at |
 | `PAGEWIRE_REACH_ADDRESS` | the reports' source address | The IP address the panel connects to |
-| `PAGEWIRE_USB_RESTART` | `on` | `on` restarts the container once for a USB device it needs but cannot open; `off` only reports it |
+| `PAGEWIRE_USB_RESTART` | `on` | `on` restarts the container once for a USB device it needs that is missing from it (Kubernetes hotplug); `off` only reports it. A device present but not openable is reported at once |
 | `PAGEWIRE_MDNS` | `on` | `off` stops Avahi from advertising on the LAN |
 | `PAGEWIRE_IPP_PORT` | `8001` | The first of five consecutive printer-application ports |
 | `PAGEWIRE_IPPUSB_PORTS` | `60000-60009` | The ipp-usb port range, 1 to 100 ports |
@@ -171,7 +190,7 @@ An invalid value, or port ranges that overlap, stops the container at start with
 A device container restarts a daemon, or itself, only once the work in progress on it has ended:
 
 - A daemon restarts when what it was started with changes: its settings or config files, the USB device nodes of the devices it serves (a device plugged in again gets a new node), or, for a printer application (`printer-app-<family>`), an installed vendor file. A simulated printer restarts when its name or location changes.
-- The whole container restarts once for a USB device it needs but cannot open (`PAGEWIRE_USB_RESTART`, see "Hotplug" in `docs/kubernetes.md`). With Docker or Podman this is not needed: the bind-mounted `/dev/bus/usb` shows new device nodes, and the cgroup rule allows them.
+- The whole container restarts once for a USB device it needs that is missing from it (`PAGEWIRE_USB_RESTART`, see "Hotplug" in `docs/kubernetes.md`). With Docker or Podman this does not happen: the bind-mounted `/dev/bus/usb` shows new device nodes, and the cgroup rule and udev group allow them. Host udev gives a new node its group a moment after the device appears; the agent watches the nodes it cannot open yet and checks them again as soon as their group or mode changes. If Status keeps showing `usb-access/<device name>`, the udev rule is missing or `PAGEWIRE_USB_GID` names another group (see [USB access with Docker or Podman](#usb-access-with-docker-or-podman)).
 
 While a restart is pending:
 
@@ -382,7 +401,7 @@ A scanned page may be at most 256 MiB, and stored scans may take 1 GiB in total.
 - Each device container dials out to the panel's agent endpoint with the shared token. The panel refuses every report while its token is shorter than 32 characters. Within one host or a cluster network the connection is plain HTTP; between hosts, use HTTPS. The device container opens no port of pagewire's own.
 - The panel needs no Kubernetes permissions and no Docker socket; it cannot start or change a container.
 - On the LAN each device container serves IPP, eSCL and mDNS, like a network printer would: on the host's address with the host network, on its own address with macvlan or Multus, and only the published ports with published ports or a LoadBalancer. The printer applications' admin pages refuse every client and their IPP admin operations answer only local clients, AirSane serves no web page, and ipp-usb passes only printing and scanning, not the printer's own web console. A web page open in a browser on the LAN can still send print and scan requests to these ports. Treat the LAN as trusted, or restrict these ports on the host.
-- The panel runs as uid 65532. The device container runs as uid 0 with every capability dropped, a read-only root file system and no privilege escalation, because USB device nodes are owned by root and its daemons share one container; it is not privileged and mounts no host path except `/dev/bus/usb`, read-only. `SECURITY.md` explains the trade-offs.
+- The panel runs as uid 65532. The device container runs as uid 65532 with every capability dropped, a read-only root file system and no privilege escalation; it reaches USB devices through a host group (Docker, Podman) or node ownership set by the container runtime (Kubernetes). It is not privileged and mounts no host path except `/dev/bus/usb`, read-only. `SECURITY.md` explains the trade-offs.
 - Driver bundles are pulled by digest and checked part by part; vendor files are checked against a pinned sha256 and the vendor's signature.
 
 Report vulnerabilities as described in `SECURITY.md`.

@@ -232,7 +232,7 @@ func TestFarmShadowing(t *testing.T) {
 			}
 		})
 	}
-	// A bundle directory over an image symlink (C4's /etc/cups/ssl) shadows it too.
+	// A bundle directory over an image symlink (such as a link base makes into /run/state) shadows it too.
 	_, err := runFarm(t, tree(t, map[string]string{"etc/cups/ssl": "->/run/state/cups-ssl"}),
 		"hplip="+tree(t, map[string]string{"etc/cups/ssl/x": "x"}))
 	if err == nil || !strings.Contains(err.Error(), "shadows image path etc/cups/ssl") {

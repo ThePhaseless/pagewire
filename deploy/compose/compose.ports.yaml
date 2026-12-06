@@ -3,6 +3,7 @@
 #
 #   printf %s "$(openssl rand -hex 16)" > deploy/compose/agent-token
 #   PAGEWIRE_ALLOWED_HOSTS=print.example.com PAGEWIRE_DEVICE_NAME=$(hostname) \
+#     PAGEWIRE_USB_GID=$(getent group pagewire-usb | cut -d: -f3) \
 #     PAGEWIRE_ADVERTISE_ADDRESS=192.168.1.10 docker compose -f deploy/compose/compose.ports.yaml up -d
 #
 # Use it where the host network is not an option. mDNS cannot cross the bridge,
@@ -42,8 +43,10 @@ services:
       - "${PAGEWIRE_PUBLISH_ADDRESS:-0.0.0.0}:8001-8005:8001-8005" # printer applications
       - "${PAGEWIRE_PUBLISH_ADDRESS:-0.0.0.0}:8090:8090" # AirSane (eSCL)
       - "${PAGEWIRE_PUBLISH_ADDRESS:-0.0.0.0}:60000-60009:60000-60009" # ipp-usb
-    # uid 0 with no capabilities: the only mode the device image runs in (SECURITY.md).
-    user: "0:0"
+    # uid 65532 with no capabilities: the only mode the device image runs in (SECURITY.md).
+    user: "65532:65532"
+    # The host group a udev rule gives the USB device nodes (README, "USB access with Docker or Podman").
+    group_add: ["${PAGEWIRE_USB_GID:?the gid of the host group your udev rule gives the USB device nodes, see README}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -53,7 +56,7 @@ services:
       - /dev/bus/usb:/dev/bus/usb:ro
       - device-data:/data
       - /tmp # print spools, on disk
-    tmpfs: ["/run:mode=0755,size=64m"]
+    tmpfs: ["/run:mode=1777,size=64m"] # world-writable: every process runs as 65532
     environment:
       PAGEWIRE_PANEL_URL: http://panel:8081
       PAGEWIRE_AGENT_TOKEN_FILE: /run/secrets/agent_token

@@ -1069,7 +1069,7 @@ func TestFilterChainPatch(t *testing.T) {
 	}
 }
 
-// The device image starts s6 through its init as uid 0, ships only after farm-check passed,
+// The device image starts s6 through its init as uid 65532, ships only after farm-check passed,
 // and every bundle records the exact base versions it was built against, which farm-check
 // compares with the device image's base.
 func TestDeviceStage(t *testing.T) {
@@ -1093,7 +1093,7 @@ func TestDeviceStage(t *testing.T) {
 	}
 	for _, want := range []string{
 		`ENTRYPOINT ["/usr/local/lib/pagewire/init"]`,
-		"USER 0:0",
+		"USER ${NONROOT_UID}:${NONROOT_UID}",
 		`LABEL io.github.thephaseless.pagewire.sources="${SOURCES_REF}"`,
 		"COPY --from=farm-check /ok /usr/share/pagewire/farm-checked",
 	} {
@@ -1190,8 +1190,8 @@ func TestS6Templates(t *testing.T) {
 }
 
 // The deploy/compose layouts (A12, A2): the panel without capabilities, engine
-// socket or published UI; the device as uid 0 without capabilities, with USB
-// through the read-only node tree and the cgroup rule only.
+// socket or published UI; the device as uid 65532 without capabilities, with USB
+// through the read-only node tree, the cgroup rule and the udev group.
 func TestComposeStatic(t *testing.T) {
 	files, err := fs.Glob(os.DirFS(root), "deploy/compose/*.yaml")
 	if err != nil || len(files) < 3 {
@@ -1245,7 +1245,10 @@ func TestComposeStatic(t *testing.T) {
 				t.Errorf("%s panel: publishes %s; only the agent endpoint 127.0.0.1:8081:8081 may be published", file, p)
 			}
 		}
-		hardened(file, "device", device, "0:0")
+		hardened(file, "device", device, "65532:65532")
+		if g := strs(get(device, "group_add")); len(g) != 1 || !strings.HasPrefix(g[0], "${PAGEWIRE_USB_GID:?") {
+			t.Errorf("%s device: group_add %v, want the PAGEWIRE_USB_GID udev group", file, g)
+		}
 		usb := false
 		for _, v := range strs(get(device, "volumes")) {
 			if strings.HasPrefix(v, "/dev/") {

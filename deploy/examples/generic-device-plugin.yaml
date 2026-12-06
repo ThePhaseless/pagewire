@@ -43,8 +43,11 @@ spec:
             # the container. The runtime expands a directory into the nodes that exist
             # when the container starts, so a device plugged in later is missing from
             # the running container (and its device cgroup). The agent notices the
-            # device it cannot open, waits for idle and restarts its container, which
-            # expands the directory again (tested in test/k8s-hotplug).
+            # needed device missing from its container, waits for idle and restarts
+            # it, which expands the directory again (tested in test/k8s-hotplug).
+            # The nodes belong to the device container's uid 65532 only when the
+            # node's runtime sets device_ownership_from_security_context
+            # (docs/kubernetes.md, "USB node ownership").
             # The vendor/product form ("usb": [{"vendor": ..., "product": ...}]) does
             # not hotplug: a unit carries the concrete /dev/bus/usb/BBB/DDD nodes of
             # the devices present when the pod was allocated, and a device plugged in

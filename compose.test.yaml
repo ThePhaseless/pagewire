@@ -10,7 +10,7 @@ services:
     image: localhost/pagewire-device:dev
     pull_policy: never
     network_mode: host
-    user: "0:0"
+    user: "65532:65532"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -18,7 +18,7 @@ services:
       - device-data:/data
       - /tmp
       - ./test/integration/drivers.lock:/etc/pagewire-it/drivers.lock:ro # written before "up"; git-ignored
-    tmpfs: ["/run:mode=0755,size=64m"]
+    tmpfs: ["/run:mode=1777,size=64m"] # world-writable: every process runs as 65532
     environment:
       PAGEWIRE_PANEL_URL: http://127.0.0.1:18081
       PAGEWIRE_AGENT_TOKEN_FILE: /run/secrets/token

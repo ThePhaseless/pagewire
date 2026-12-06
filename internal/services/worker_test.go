@@ -848,3 +848,60 @@ func TestFamilyErrorsKeepsTheInstallError(t *testing.T) {
 		t.Errorf("familyErrors(nil) = %v", got)
 	}
 }
+
+// attribWatch is an injected Options.WatchAttrib: one watch at a time.
+type attribWatch struct {
+	mu      sync.Mutex
+	paths   []string
+	changed func(string)
+	ctx     context.Context
+	calls   int
+}
+
+func (a *attribWatch) watch(ctx context.Context, paths []string, changed func(string)) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.paths, a.changed, a.ctx = slices.Clone(paths), changed, ctx
+	a.calls++
+	return nil
+}
+
+func (a *attribWatch) get() ([]string, func(string), context.Context, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.paths, a.changed, a.ctx, a.calls
+}
+
+// A node host udevd regroups after the uevent (Docker or Podman, uid 65532)
+// changes only its attributes: the IN_ATTRIB watch on denied nodes re-runs
+// the check, and the watch ends once nothing is denied.
+func TestDeniedNodeRecheckedOnAttrib(t *testing.T) {
+	aw := &attribWatch{}
+	h := newHarness(t, func(_ *harness, o *Options) { o.WatchAttrib = aw.watch })
+	dev := usbDev("04f9", "0042", 5, printerIfc...)
+	h.mu.Lock()
+	h.open = opener(unix.EACCES, "001/005")
+	h.mu.Unlock()
+	spec := &device.Spec{Mode: device.ModeUSB, Printers: []device.PrinterSpec{{ID: "p", Family: "ps", USB: dev.Key()}}}
+	h.w.SetDesired(spec, []device.USBDevice{dev}, nil, nil)
+	node := filepath.Join(usbRoot, "001", "005")
+	h.until("watch on the denied node", func() bool {
+		paths, _, _, _ := aw.get()
+		return slices.Equal(h.w.Status().USBDenied, []string{"001/005"}) && slices.Equal(paths, []string{node})
+	})
+	_, changed, ctx, calls := aw.get()
+	// udevd regroups the node: the open now works, and the chmod is the event.
+	h.mu.Lock()
+	h.open = func(string) error { return nil }
+	h.mu.Unlock()
+	changed(node)
+	h.until("denied cleared", func() bool { return len(h.w.Status().USBDenied) == 0 })
+	select {
+	case <-ctx.Done():
+	case <-time.After(wait):
+		t.Fatal("watch still running with nothing denied")
+	}
+	if _, _, _, n := aw.get(); n != calls {
+		t.Errorf("watch set up %d times, want %d", n, calls)
+	}
+}

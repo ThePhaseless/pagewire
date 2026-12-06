@@ -24,8 +24,8 @@ var usbRoot = "/dev/bus/usb"
 // deadline at a known instant, read when the ledger is read.
 const ledgerTTL = 24 * time.Hour
 
-// Ledger records the container restarts done for unopenable USB devices
-// (A8), so each device at each address causes at most one.
+// Ledger records the container restarts done for USB devices missing from
+// the container (A8), so each device at each address causes at most one.
 type Ledger struct {
 	Path string           // <data>/state/usb-restarts.json
 	Now  func() time.Time // nil: time.Now
@@ -94,9 +94,10 @@ func OpenNode(path string) error {
 }
 
 // Check finds the needed USB devices the container cannot open: the spec's
-// bound devices plus attached restart candidates. Those not in the ledger are
-// returned in restart when restartOn, else in denied; ledger hits go to
-// denied (node form, sorted). It has no side effect beyond reading the ledger.
+// bound devices plus attached restart candidates. Those missing from the
+// container and not in the ledger are returned in restart when restartOn;
+// every other one goes to denied (node form, sorted). It has no side effect
+// beyond reading the ledger.
 func Check(spec *device.Spec, attached []device.USBDevice, cat *catalog.Catalog, ledger Ledger, open func(string) error, restartOn bool) (restart []device.USBDevice, denied []string) {
 	bound := map[device.USBKey]bool{}
 	if spec != nil {
@@ -114,7 +115,13 @@ func Check(spec *device.Spec, attached []device.USBDevice, cat *catalog.Catalog,
 		if !bound[d.Key()] && !cat.RestartCandidate(d) {
 			continue
 		}
-		if unopenable(open(filepath.Join(usbRoot, d.Node()))) == nil {
+		err := unopenable(open(filepath.Join(usbRoot, d.Node())))
+		if err == nil {
+			continue
+		}
+		// Only a node missing from the container comes back with a restart (Kubernetes hotplug); ownership and the cgroup stay the same.
+		if !errors.Is(err, fs.ErrNotExist) {
+			deniedSet[d.Node()] = true
 			continue
 		}
 		if seen == nil {

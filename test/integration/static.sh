@@ -18,6 +18,8 @@ cd "$repo"
 
 export PAGEWIRE_IMAGE=${PAGEWIRE_IMAGE:-localhost/pagewire:dev}
 export PAGEWIRE_DEVICE_IMAGE=${PAGEWIRE_DEVICE_IMAGE:-localhost/pagewire-device:dev}
+# No USB device in this test: the container's own gid stands in for the udev group.
+export PAGEWIRE_USB_GID=${PAGEWIRE_USB_GID:-65532}
 export PAGEWIRE_TOKEN_FILE=${PAGEWIRE_TOKEN_FILE:-$repo/test/integration/token}
 export PAGEWIRE_ALLOWED_HOSTS=127.0.0.1 PAGEWIRE_DEVICE_NAME=it
 # The runner's default-route source address: what the device advertises in
@@ -94,13 +96,18 @@ check() { # <container> <user>
 	docker inspect --format '{{json .HostConfig.CapDrop}}' "$c" | grep -q 'ALL' || echo "$c: CapDrop $(docker inspect --format '{{json .HostConfig.CapDrop}}' "$c")"
 }
 check "$panel" 65532:65532
-check "$device" 0:0
+check "$device" 65532:65532
 # The panel image has no shell: read its one process from the host.
 caps=$(grep -E '^Cap(Eff|Prm|Bnd):' "/proc/$(docker inspect --format '{{.State.Pid}}' "$panel")/status")
 caps+=$'\n'$(docker exec "$device" sh -c 'grep -s -H -E "^Cap(Eff|Prm|Bnd):" /proc/[0-9]*/status')
 echo "$caps" | grep -q 'CapBnd' || fail "no capability sets read"
 if echo "$caps" | grep -v -E ':[[:space:]]*0+$'; then
 	fail "a process holds capabilities"
+fi
+ids=$(docker exec "$device" sh -c 'grep -s -H -E "^(Uid|Gid):" /proc/[0-9]*/status')
+echo "$ids" | grep -q 'Uid:' || fail "no process ids read"
+if echo "$ids" | grep -v -E '(Uid|Gid):[[:space:]]+65532([[:space:]]+65532){3}$'; then
+	fail "a process runs with another uid or gid than 65532"
 fi
 
 phase first
