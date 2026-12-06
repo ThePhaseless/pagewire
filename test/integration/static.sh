@@ -141,7 +141,11 @@ dpid=$(docker inspect -f '{{.State.Pid}}' "$device")
 	sudo grep -E 'State|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt' /proc/$dpid/status
 	sudo pstree -apT $dpid | head -40
 	for p in $(sudo pgrep -P $dpid); do echo "child $p $(sudo cat /proc/$p/comm) $(sudo grep -E 'State|SigPnd|ShdPnd' /proc/$p/status | tr '\n' ' ')"; done
-	sudo journalctl -u podman.service --no-pager --since '-2min' | grep -i -E 'stop|kill|signal|restart' | tail -30
+	sudo journalctl -u podman.service --no-pager --since '-2min' | grep -i -E 'stop|kill|signal|restart|resort|warn|error' | tail -30
+	echo "=== DIAG sending SIGTERM to host pid $dpid ourselves"
+	sudo kill -TERM $dpid
+	timeout 5 docker wait "$device" >/dev/null 2>&1 && echo "=== DIAG exited after our SIGTERM" || echo "=== DIAG still running after our SIGTERM"
+	sudo journalctl -u podman.service --no-pager --since '-1min' | grep -i -E 'resort|warn|error|stop' | tail -10
 ) &
 start=$(date +%s%N)
 docker stop -t 15 "$device"
