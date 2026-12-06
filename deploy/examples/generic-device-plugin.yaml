@@ -1,5 +1,5 @@
-# Example: squat/generic-device-plugin exposing the USB printers and scanners as the
-# extended resource devic.es/printer, which pagewire's PAGEWIRE_USB_RESOURCE names.
+# Example: squat/generic-device-plugin exposing the host's USB bus as the extended
+# resource devic.es/usb, which the device DaemonSet in deploy/device requests.
 # Based on the upstream manifest at release 0.2.0.
 apiVersion: apps/v1
 kind: DaemonSet
@@ -37,24 +37,25 @@ spec:
           args:
             # The resource name is <domain>/<device name>. 0.2.0 changed the default
             # domain from squat.ai to devic.es; it is passed explicitly so the name stays
-            # devic.es/printer on any version. It must match PAGEWIRE_USB_RESOURCE.
+            # devic.es/usb on any version. deploy/device requests it.
             - --domain=devic.es
-            # One group lists every USB printer and scanner pagewire may use; replace
-            # VVVV:PPPP and WWWW:QQQQ with their USB vendor and product IDs (4 lowercase
-            # hex digits, as lsusb shows them), one "usb" entry each, and add "serial"
-            # to pick one unit. On each node where at least one entry matches, the
-            # group advertises "count" units of devic.es/printer, and every unit
-            # carries all of that node's matched devices (entries that match nothing
-            # there are skipped). So the resource cannot pick one device among several,
-            # but it does pick the node: nodes without a match advertise 0, and
-            # pagewire runs one device pod on each node that advertises more.
-            # Every USB container of that pod requests one unit: the probe, ipp-usb,
-            # up to five printer applications and AirSane, so count 8 always suffices.
-            # The probe pod pagewire runs before anything is configured requests one
-            # too, so with no device plugged in that pod stays Pending.
-            # A device listed here is visible to ipp-usb and AirSane in the device pod
-            # even when pagewire is told not to use it: leave such devices out.
-            - '--device={"name":"printer","groups":[{"count":8,"usb":[{"vendor":"VVVV","product":"PPPP"},{"vendor":"WWWW","product":"QQQQ"}]}]}'
+            # The directory form: each unit hands the whole /dev/bus/usb directory to
+            # the container. The runtime expands a directory into the nodes that exist
+            # when the container starts, so a device plugged in later is missing from
+            # the running container (and its device cgroup). The agent notices the
+            # needed device missing from its container, waits for idle and restarts
+            # it, which expands the directory again (tested in test/k8s-hotplug).
+            # The nodes belong to the device container's uid 65532 only when the
+            # node's runtime sets device_ownership_from_security_context
+            # (docs/kubernetes.md, "USB node ownership").
+            # The vendor/product form ("usb": [{"vendor": ..., "product": ...}]) does
+            # not hotplug: a unit carries the concrete /dev/bus/usb/BBB/DDD nodes of
+            # the devices present when the pod was allocated, and a device plugged in
+            # (or replugged) later gets a node that allocation does not list.
+            # count 1: one device container per node (deploy/device) takes it. It
+            # sees every USB device on that node, so label only nodes whose USB
+            # devices pagewire may use.
+            - '--device={"name":"usb","groups":[{"paths":[{"path":"/dev/bus/usb"}],"count":1}]}'
           ports:
             - name: http
               containerPort: 8080

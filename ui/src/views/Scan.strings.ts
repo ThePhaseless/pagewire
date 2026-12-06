@@ -23,6 +23,8 @@ export const scanStrings = {
   /** Why Scan is off while another scanner's scan runs (pagewire runs one scan at a time). */
   otherScanRunning: (scanner: string | undefined) =>
     `${scanner ?? "Another scanner"} is scanning. Wait for that scan to finish.`,
+  /** Why Scan is off while the scanner's device container waits to restart. */
+  restarting: "Restarting soon; scanning resumes after the restart",
   scanning: (pages: number) =>
     pages === 0 ? "Scanning…" : `Scanning… ${pages} ${pages === 1 ? "page" : "pages"} so far`,
   result: {

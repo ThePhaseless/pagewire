@@ -94,27 +94,9 @@ func (f *fakeBackend) one(t *testing.T) *device.Spec {
 	return specs[0]
 }
 
-type restartBackend struct {
-	*fakeBackend
-	restarts []string // workloads
-}
-
-func (r *restartBackend) RestartPod(_ context.Context, w string) error {
-	r.mu.Lock()
-	r.restarts = append(r.restarts, w)
-	r.mu.Unlock()
-	return nil
-}
-
-func (r *restartBackend) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.restarts)
-}
-
-// nodeBackend is a k8s-like backend: it lists nodes and restarts pods.
+// nodeBackend is a devices-like backend: it lists the reporting workloads.
 type nodeBackend struct {
-	*restartBackend
+	*fakeBackend
 	nodes    []string
 	nodesErr error
 	onNodes  func()
@@ -131,25 +113,7 @@ func (n *nodeBackend) USBNodes(context.Context) ([]string, error) {
 }
 
 func newNodeBackend(nodes ...string) *nodeBackend {
-	return &nodeBackend{restartBackend: &restartBackend{fakeBackend: &fakeBackend{}}, nodes: nodes}
-}
-
-// deviceBackend records SetUSBDevices calls, and whether each came before an Apply.
-type deviceBackend struct {
-	*fakeBackend
-	devs    [][]device.USBDevice
-	staged  []bool
-	applies []int // len(devs) at each Apply
-}
-
-func (d *deviceBackend) SetUSBDevices(devs []device.USBDevice, beforeApply bool) {
-	d.devs = append(d.devs, devs)
-	d.staged = append(d.staged, beforeApply)
-}
-
-func (d *deviceBackend) Apply(ctx context.Context, s []*device.Spec) error {
-	d.applies = append(d.applies, len(d.devs))
-	return d.fakeBackend.Apply(ctx, s)
+	return &nodeBackend{fakeBackend: &fakeBackend{}, nodes: nodes}
 }
 
 type fakePrinter struct {
@@ -236,13 +200,7 @@ func newHarness(t *testing.T, o Options) *harness {
 	switch b := o.Backend.(type) {
 	case nil:
 		o.Backend = h.b
-	case *restartBackend:
-		h.b = b.fakeBackend
 	case *nodeBackend:
-		h.b = b.fakeBackend
-	case *deviceBackend:
-		h.b = b.fakeBackend
-	case *notifyBackend:
 		h.b = b.fakeBackend
 	}
 	if o.BackendName == "" {
@@ -423,7 +381,7 @@ func validate(t *testing.T, def string, v any) {
 
 func TestNoLockAcrossBackendCalls(t *testing.T) {
 	nb := newNodeBackend()
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	h.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
 	call := func() {
 		h.c.Current()
@@ -518,7 +476,7 @@ func TestOverallPhase(t *testing.T) {
 		wantPhase(t, h.step(), "error", "probe: CrashLoopBackOff")
 	})
 	t.Run("no config, unschedulable probe", func(t *testing.T) {
-		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 		h.c.ConfigMissing()
 		h.step()
 		h.b.set(device.Observation{Phase: device.PhasePending, Unschedulable: true, Message: "0/3 nodes"})
@@ -600,7 +558,7 @@ func samsungQueue(r *device.AgentReport) {
 }
 
 func TestTwoPrintersTwoScanners(t *testing.T) {
-	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	h.c.ConfigApplied(officeConfig(t), "e")
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	withServices := func(r *device.AgentReport) { r.Services = officeServices() }
@@ -648,7 +606,7 @@ func TestTwoPrintersTwoScanners(t *testing.T) {
 
 func TestTwoNodes(t *testing.T) {
 	nb := newNodeBackend("n1", "n2")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	hp, sam := dev(t, "ippusb-mfp", "03f0:2754"), dev(t, "samsung-scx4300-mfp", "04e8:342e")
 	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
 	h.reportOn(t, "n1", "ippusb-mfp")
@@ -666,78 +624,9 @@ func TestTwoNodes(t *testing.T) {
 		t.Fatalf("n1 desired state %+v", ds)
 	}
 
-	t.Run("lister error: single-node", func(t *testing.T) {
-		nb := newNodeBackend()
-		nb.nodesErr = fmt.Errorf("%w: nodes is forbidden", device.ErrSingleNode)
-		h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-		h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp)}), "e")
-		h.report(t, "ippusb-mfp")
-		h.step()
-		if sp := h.b.one(t); sp.Node != "" || len(sp.Printers) != 1 {
-			t.Fatalf("spec %+v", sp)
-		}
-	})
-	t.Run("transient lister error: keep the set, no Apply", func(t *testing.T) {
-		nb := newNodeBackend("n1", "n2")
-		h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-		h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
-		h.reportOn(t, "n1", "ippusb-mfp")
-		h.reportOn(t, "n2", "samsung-scx4300-mfp")
-		h.step()
-		before := len(h.b.applies())
-		nb.mu.Lock()
-		nb.nodesErr = errors.New("list nodes: etcd timeout")
-		nb.mu.Unlock()
-		h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp)}), "e2") // a change that would Apply
-		h.clock.add(retryDelay(1))
-		s := h.step()
-		if n := len(h.b.applies()); n != before {
-			t.Fatalf("%d Applies during a transient node-list error, want %d: %+v", n, before, h.b.last(t))
-		}
-		if ws := workloadNodes(s); !slices.Equal(ws, []string{"n1", "n2"}) {
-			t.Errorf("workloads %v, want the previous set", ws)
-		}
-		i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "nodes" })
-		if i < 0 || s.Reconcile[i].OK || !strings.Contains(s.Reconcile[i].Message, "listing nodes failed: list nodes: etcd timeout") {
-			t.Errorf("reconcile %+v, want a failed nodes item during the blip", s.Reconcile)
-		}
-		nb.mu.Lock()
-		nb.nodesErr = nil
-		nb.mu.Unlock()
-		s = h.step()
-		if i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "nodes" }); i < 0 || !s.Reconcile[i].OK {
-			t.Errorf("reconcile %+v, want the nodes item cleared after the blip", s.Reconcile)
-		}
-		if specs := h.b.last(t); len(specs) != 2 || specs[0].Node != "n1" || len(specs[1].Printers) != 0 {
-			t.Errorf("after the blip specs %+v", specs)
-		}
-	})
-	t.Run("transient lister error at cold start: reports kept", func(t *testing.T) {
-		nb := newNodeBackend("n1", "n2")
-		nb.nodesErr = errors.New("list nodes: etcd timeout")
-		h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-		h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
-		h.reportOn(t, "n1", "ippusb-mfp")
-		h.reportOn(t, "n2", "samsung-scx4300-mfp")
-		h.step()
-		h.step()
-		wantApplies(t, h.b, 0)
-		nb.mu.Lock()
-		nb.nodesErr = nil
-		nb.mu.Unlock()
-		s := h.step()
-		if i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "nodes" }); i < 0 || !s.Reconcile[i].OK {
-			t.Errorf("reconcile %+v, want the nodes item cleared after the blip", s.Reconcile)
-		}
-		for _, sp := range h.b.last(t) {
-			if sp.Mode == device.ModeProbe || len(sp.Printers) != 1 {
-				t.Fatalf("spec %+v, want the node's printer", sp)
-			}
-		}
-	})
 	t.Run("empty node list: one node-less probe", func(t *testing.T) {
 		nb := newNodeBackend()
-		h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+		h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 		h.c.ConfigMissing()
 		h.step()
 		if sp := h.b.one(t); sp.Node != "" || sp.Mode != device.ModeProbe {
@@ -746,7 +635,7 @@ func TestTwoNodes(t *testing.T) {
 	})
 	t.Run("no config: a probe per node", func(t *testing.T) {
 		nb := newNodeBackend("n1", "n2")
-		h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+		h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 		h.c.ConfigMissing()
 		h.step()
 		specs := h.b.last(t)
@@ -787,7 +676,7 @@ func TestDisabledEntries(t *testing.T) {
 
 func TestSimulatedJoinFirstWorkload(t *testing.T) {
 	nb := newNodeBackend("n1", "n2")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	sam := dev(t, "samsung-scx4300-mfp", "04e8:342e")
 	cfg := cfgOf([]config.Printer{usbPrinter("samsung", sam), simPrinter("sim-b"), simPrinter("sim-a")}, simScanner("sim-scan"))
 	h.c.ConfigApplied(cfg, "e")
@@ -914,7 +803,7 @@ func TestDesiredStateQueue(t *testing.T) {
 }
 
 func TestQueueDeviceIDFromCache(t *testing.T) {
-	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	sam := dev(t, "samsung-scx4300-mfp", "04e8:342e")
 	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("samsung", sam)}), "e")
@@ -1002,8 +891,7 @@ func TestNoDriver(t *testing.T) {
 }
 
 func TestStickyPrinterOff(t *testing.T) {
-	rb := &restartBackend{fakeBackend: &fakeBackend{}}
-	h := newHarness(t, Options{Backend: rb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{BackendName: BackendDevices, USBAvailable: true})
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	h.c.ConfigApplied(mfpConfig(t, "samsung-scx4300-mfp"), "e")
 	sam := catalog.Fixture("samsung-scx4300-mfp").Devices[0]
@@ -1029,16 +917,13 @@ func TestStickyPrinterOff(t *testing.T) {
 	if ds.Hash != first.Hash || len(ds.Queues) != 1 {
 		t.Fatalf("desired %+v, want the sticky printer's queue", ds)
 	}
-	if rb.count() != 0 {
-		t.Fatalf("%d restarts for a switched-off printer", rb.count())
-	}
 }
 
 // TestStickySurvivesInvalidConfig: an invalid file without last-good keeps
 // the sticky placement, so a printer that is off when the file turns valid
 // again does not roll the pod.
 func TestStickySurvivesInvalidConfig(t *testing.T) {
-	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	cfg := mfpConfig(t, "samsung-scx4300-mfp")
 	h.c.ConfigApplied(cfg, "e")
@@ -1056,207 +941,8 @@ func TestStickySurvivesInvalidConfig(t *testing.T) {
 	}
 }
 
-// replug runs the replug restart cases per device on k8s.
-type replug struct {
-	t  *testing.T
-	h  *harness
-	rb *restartBackend
-	p  device.USBDevice
-}
-
-func newReplug(t *testing.T, backend string) *replug {
-	rb := &restartBackend{fakeBackend: &fakeBackend{}}
-	h := newHarness(t, Options{Backend: rb, BackendName: backend, USBAvailable: true})
-	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
-	h.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
-	return &replug{t: t, h: h, rb: rb, p: catalog.Fixture("ippusb-mfp").Devices[0]}
-}
-
-// at moves p to address a in Attached; probeNodes nil keeps p's node.
-func (r *replug) send(pod string, invAddr, attAddr int, probeNodes []string) {
-	r.t.Helper()
-	r.h.report(r.t, "ippusb-mfp", func(rep *device.AgentReport) {
-		rep.PodUID = pod
-		inv := r.p
-		inv.Address = invAddr
-		rep.Inventory.Devices = []device.USBDevice{inv}
-		att := r.p
-		att.Address, att.DeviceID = attAddr, ""
-		rep.Attached = []device.USBDevice{att}
-		rep.ProbeNodes = probeNodes
-		if rep.ProbeNodes == nil {
-			rep.ProbeNodes = []string{inv.Node()}
-		}
-	})
-	r.h.step()
-}
-
-func (r *replug) want(n int) {
-	r.t.Helper()
-	if got := r.rb.count(); got != n {
-		r.t.Fatalf("%d restarts, want %d", got, n)
-	}
-}
-
-func TestReplugMovedRestartsOnce(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	r.send("pod", 4, 4, nil)
-	r.send("pod", 4, 5, nil)
-	r.h.clock.add(20 * time.Second)
-	r.send("pod", 4, 5, nil)
-	r.want(0)
-	r.h.clock.add(10 * time.Second)
-	r.send("pod", 4, 5, nil)
-	r.want(1)
-	for range 3 {
-		r.h.clock.add(20 * time.Second)
-		r.send("pod", 4, 5, nil)
-	}
-	r.want(1)
-	s := r.h.c.Current()
-	wantEntry(t, s.Printers[0].Phase, s.Printers[0].Message, "degraded", msgUSBStale)
-	wantEntry(t, s.Scanners[0].Phase, s.Scanners[0].Message, "degraded", msgUSBStale)
-}
-
-func TestUnallocatedNodeRestartsOnce(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	r.send("pod", 4, 4, []string{"001/099"})
-	r.h.clock.add(replugDelay)
-	r.send("pod", 4, 4, []string{"001/099"})
-	r.want(1)
-	for range 4 {
-		r.h.clock.add(30 * time.Second)
-		r.send("pod-2", 4, 4, []string{"001/099"})
-	}
-	r.want(1)
-	s := r.h.c.Current()
-	wantEntry(t, s.Printers[0].Phase, s.Printers[0].Message, "degraded", msgUSBStale)
-}
-
-func TestReplugTwiceRestartsTwice(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	r.send("pod", 4, 5, nil)
-	r.h.clock.add(replugDelay)
-	r.send("pod", 4, 5, nil)
-	r.want(1)
-	r.send("pod-2", 5, 5, nil) // the new pod holds the new node: the latch resets
-	r.send("pod-2", 5, 6, nil)
-	r.h.clock.add(replugDelay)
-	r.send("pod-2", 5, 6, nil)
-	r.want(2)
-}
-
-func TestReplugFlapNoRestart(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	r.send("pod", 4, 5, nil)
-	r.h.clock.add(20 * time.Second)
-	r.send("pod", 4, 4, nil)
-	r.send("pod", 4, 5, nil)
-	r.h.clock.add(20 * time.Second)
-	r.send("pod", 4, 5, nil)
-	r.want(0)
-}
-
-func TestTwoDevicesOneRestart(t *testing.T) {
-	rb := &restartBackend{fakeBackend: &fakeBackend{}}
-	h := newHarness(t, Options{Backend: rb, BackendName: BackendK8s, USBAvailable: true})
-	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
-	h.c.ConfigApplied(officeConfig(t), "e")
-	office := catalog.Fixture("office").Devices
-	moved := func(r *device.AgentReport) {
-		for _, d := range office {
-			d.DeviceID = ""
-			if d.VendorID == "03f0" || d.VendorID == "04e8" {
-				d.Address += 20
-			}
-			r.Attached = append(r.Attached, d)
-		}
-		for _, d := range office {
-			r.ProbeNodes = append(r.ProbeNodes, d.Node())
-		}
-	}
-	h.report(t, "office", moved)
-	h.step()
-	h.clock.add(replugDelay)
-	h.report(t, "office", moved)
-	h.step()
-	if !slices.Equal(rb.restarts, []string{""}) {
-		t.Fatalf("restarts %v, want one of the node-less workload", rb.restarts)
-	}
-}
-
-func TestOldAgentNoRestarts(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	for range 3 {
-		r.h.report(t, "ippusb-mfp")
-		r.h.step()
-		r.h.clock.add(replugDelay)
-	}
-	r.want(0)
-}
-
-// A device that appears without a known device ID restarts the pod once,
-// and the new pod's report adds it to the spec.
-func TestAppearedWithoutDeviceID(t *testing.T) {
-	for _, backend := range []string{BackendK8s, BackendDocker} {
-		t.Run(backend, func(t *testing.T) {
-			r := newReplug(t, backend)
-			att := r.p
-			att.DeviceID = ""
-			appeared := func(rep *device.AgentReport) { rep.Attached, rep.ProbeNodes = []device.USBDevice{att}, []string{} }
-			r.h.report(t, "none", appeared)
-			s := r.h.step()
-			if sp := r.h.b.one(t); len(sp.Printers) != 0 || len(sp.Scanners) != 1 {
-				t.Fatalf("spec %+v, want the scanner only until the printer's device ID is known", sp)
-			}
-			wantEntry(t, s.Printers[0].Phase, s.Printers[0].Message, "deploying", msgNewDevice)
-			r.h.clock.add(replugDelay)
-			r.h.report(t, "none", appeared)
-			r.h.step()
-			r.want(1)
-			r.h.clock.add(replugDelay)
-			r.h.report(t, "none", appeared)
-			r.h.step()
-			r.want(1)
-			r.send("pod-2", 4, 4, nil)
-			if sp := r.h.b.one(t); len(sp.Printers) != 1 || len(sp.Scanners) != 1 {
-				t.Fatalf("spec %+v, want the printer and scanner", sp)
-			}
-			r.want(1)
-		})
-	}
-}
-
-// k8s: a sticky entry whose pod started while the device was off, with the
-// device ID cached: when the device attaches, one restart after 30 s.
-func TestAppearedStickyRestartsOnce(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	r.send("pod", 4, 4, nil)
-	first := r.h.b.one(t)
-	off := func(rep *device.AgentReport) {
-		rep.PodUID, rep.Attached, rep.ProbeNodes = "pod-2", []device.USBDevice{}, []string{}
-	}
-	r.h.report(t, "none", off)
-	r.h.step()
-	att := r.p
-	att.DeviceID, att.Address = "", 7
-	on := func(rep *device.AgentReport) {
-		rep.PodUID, rep.Attached, rep.ProbeNodes = "pod-2", []device.USBDevice{att}, []string{}
-	}
-	r.h.report(t, "none", on)
-	r.h.step()
-	r.want(0)
-	r.h.clock.add(replugDelay)
-	r.h.report(t, "none", on)
-	r.h.step()
-	r.want(1)
-	if sp := r.h.b.one(t); sp.Hash != first.Hash {
-		t.Fatalf("spec changed: %+v", sp)
-	}
-}
-
 func TestConnectionRefusedGrace(t *testing.T) {
-	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	h.c.ConfigApplied(mfpConfig(t, "samsung-scx4300-mfp"), "e")
 	refused := func(r *device.AgentReport) {
@@ -1315,7 +1001,7 @@ func TestScannerCapsCached(t *testing.T) {
 
 func TestBlobWorkload(t *testing.T) {
 	nb := newNodeBackend("n1", "n2")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	hp, sam := dev(t, "hp-legacy-mfp", "03f0:042a"), dev(t, "samsung-scx4300-mfp", "04e8:342e")
 	cfg := cfgOf([]config.Printer{usbPrinter("samsung", sam), usbPrinter("hp", hp)})
 	cfg.Licenses.AcceptedEULAs = []config.EULARef{{ID: "hplip-plugin", Version: "3.24.4", TextSHA256: textSHA}}
@@ -1335,7 +1021,7 @@ func TestBlobWorkload(t *testing.T) {
 		t.Fatalf("n1 stage %+v", ds.StageEULAs)
 	}
 
-	// Two nodes needing blobs: the first keeps them, and the nodes item says so.
+	// Two nodes needing blobs: each device container gets them.
 	hp2 := hp
 	hp2.Serial = "OTHER"
 	cfg2 := cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("hp2", hp2)})
@@ -1344,19 +1030,18 @@ func TestBlobWorkload(t *testing.T) {
 	h.reportOn(t, "n1", "hp-legacy-mfp", func(r *device.AgentReport) { r.Inventory.Devices[0].Serial = "OTHER" })
 	s := h.step()
 	specs = h.b.last(t)
-	if len(specs[0].Blobs) != 1 || len(specs[1].Blobs) != 0 {
-		t.Fatalf("specs %+v", specs)
+	if len(specs[0].Blobs) != 1 || len(specs[1].Blobs) != 1 {
+		t.Fatalf("specs %+v, want the blob on both nodes", specs)
 	}
-	i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "nodes" })
-	if i < 0 || s.Reconcile[i].OK || !strings.Contains(s.Reconcile[i].Message, "n1, n2") {
-		t.Fatalf("reconcile %+v", s.Reconcile)
+	if i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "nodes" }); i >= 0 {
+		t.Fatalf("reconcile %+v, want no nodes item", s.Reconcile)
 	}
 }
 
 // A control-plane restart with a running pod: no Apply until it reports,
 // and its first report yields the same spec hash.
 func TestControlPlaneRestartSingleNode(t *testing.T) {
-	before := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	before := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	before.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
 	before.report(t, "ippusb-mfp")
 	before.step()
@@ -1364,7 +1049,7 @@ func TestControlPlaneRestartSingleNode(t *testing.T) {
 
 	for _, phase := range []string{device.PhaseRunning, device.PhasePending} {
 		t.Run(phase, func(t *testing.T) {
-			h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+			h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 			h.b.set(device.Observation{Phase: phase})
 			h.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
 			s := h.step()
@@ -1382,7 +1067,7 @@ func TestControlPlaneRestartSingleNode(t *testing.T) {
 		})
 	}
 	t.Run("never reporting", func(t *testing.T) {
-		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 		h.b.set(device.Observation{Phase: device.PhaseRunning})
 		h.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
 		h.clock.set(t0, pendingWait)
@@ -1392,7 +1077,7 @@ func TestControlPlaneRestartSingleNode(t *testing.T) {
 		}
 	})
 	t.Run("absent pod applies at once", func(t *testing.T) {
-		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 		h.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
 		h.step()
 		wantApplies(t, h.b, 1)
@@ -1408,7 +1093,7 @@ func TestControlPlaneRestartMultiNode(t *testing.T) {
 			nb.obs = []device.Observation{{Workload: "n1", Phase: device.PhaseRunning}, {Workload: "n2", Phase: device.PhaseRunning}}
 		}
 	}
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	hp, sam := dev(t, "ippusb-mfp", "03f0:2754"), dev(t, "samsung-scx4300-mfp", "04e8:342e")
 	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
 	h.step()
@@ -1423,7 +1108,7 @@ func TestControlPlaneRestartMultiNode(t *testing.T) {
 	wantApplies(t, h.b, 1)
 	specs := h.b.last(t)
 
-	ref := newHarness(t, Options{Backend: newNodeBackend("n1", "n2"), BackendName: BackendK8s, USBAvailable: true})
+	ref := newHarness(t, Options{Backend: newNodeBackend("n1", "n2"), BackendName: BackendDevices, USBAvailable: true})
 	ref.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
 	ref.reportOn(t, "n1", "ippusb-mfp")
 	ref.reportOn(t, "n2", "samsung-scx4300-mfp")
@@ -1437,7 +1122,7 @@ func TestControlPlaneRestartMultiNode(t *testing.T) {
 // Until the watcher's first callback the file is not known to be missing, so
 // the controller must not tear down or probe over a running device pod.
 func TestNoApplyBeforeConfigRead(t *testing.T) {
-	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	h.b.set(device.Observation{Phase: device.PhaseRunning})
 	h.step()
 	h.clock.set(t0, 10*time.Minute)
@@ -1454,7 +1139,7 @@ func TestNoApplyBeforeConfigRead(t *testing.T) {
 
 func TestUSBUnavailable(t *testing.T) {
 	const msg = "USB printers and scanners need a USB resource (set --usb-resource)"
-	h := newHarness(t, Options{BackendName: BackendK8s, USBUnavailable: msg})
+	h := newHarness(t, Options{BackendName: BackendDevices, USBUnavailable: msg})
 	cfg := mfpConfig(t, "ippusb-mfp")
 	cfg.Printers = append(cfg.Printers, simPrinter("sim"))
 	h.c.ConfigApplied(cfg, "e")
@@ -1569,7 +1254,7 @@ func TestRequiredEULA(t *testing.T) {
 // A queue that runs the app's own driver choice instead of the decided one
 // (the app lacks the index's driver) leaves the printer degraded.
 func TestQueueDriverFallbackDegraded(t *testing.T) {
-	h := newHarness(t, Options{BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{BackendName: BackendDevices, USBAvailable: true})
 	h.c.ConfigApplied(mfpConfig(t, "samsung-scx4300-mfp"), "e1")
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	msg := "Driver x is not in use: the printer application runs its own driver choice."
@@ -1782,59 +1467,13 @@ func TestConvertedFormats(t *testing.T) {
 	}
 }
 
-func TestUSBDevicesPassedBeforeApply(t *testing.T) {
-	db := &deviceBackend{fakeBackend: &fakeBackend{obs: []device.Observation{{Phase: device.PhaseRunning}}}}
-	h := newHarness(t, Options{Backend: db, BackendName: BackendDocker, USBAvailable: true})
-	h.c.ConfigApplied(officeConfig(t), "e")
-	h.step() // no report yet: wait, no Apply and no devices
-	if len(db.devs) != 0 {
-		t.Fatalf("devices set while waiting: %v", db.devs)
-	}
-	h.report(t, "office")
-	h.step()
-	if len(db.devs) != 1 || len(db.devs[0]) != 2 || db.devs[0][0].Address != 4 || db.devs[0][1].Address != 9 {
-		t.Fatalf("devices %+v, want the HP and the Samsung once each", db.devs)
-	}
-	if !slices.Equal(db.applies, []int{1}) {
-		t.Fatalf("Apply after %v SetUSBDevices calls, want [1]", db.applies)
-	}
-	h.step() // same specs, no Apply: the devices are taken at once
-	if !slices.Equal(db.staged, []bool{true, false}) || !slices.Equal(db.applies, []int{1}) {
-		t.Fatalf("staged %v, applies %v: want [true false], [1]", db.staged, db.applies)
-	}
-	h.c.ConfigApplied(simConfig(), "e2")
-	h.step()
-	if last := db.devs[len(db.devs)-1]; len(last) != 0 {
-		t.Fatalf("simulated devices %+v, want none", last)
-	}
-}
-
-func TestDetect(t *testing.T) {
-	rb := &restartBackend{fakeBackend: &fakeBackend{}}
-	h := newHarness(t, Options{Backend: rb, BackendName: BackendK8s, USBAvailable: true})
-	h.c.ConfigMissing()
-	h.step()
-	if err := h.c.Detect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	h.clock.add(10 * time.Second)
-	_ = h.c.Detect(context.Background())
-	if !slices.Equal(rb.restarts, []string{""}) {
-		t.Fatalf("restarts %v, want one within 30 s", rb.restarts)
-	}
-	sim := newHarness(t, Options{})
-	if err := sim.c.Detect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // After a control-plane restart, a node whose only printer is off is not
 // listed but still runs its pod: nothing is applied until it reports, so its
 // workload is not deleted.
 func TestControlPlaneRestartUnlistedNode(t *testing.T) {
 	nb := newNodeBackend("n1")
 	nb.obs = []device.Observation{{Workload: "n1", Phase: device.PhaseRunning}, {Workload: "n2", Phase: device.PhaseRunning}}
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	hp, sam := dev(t, "ippusb-mfp", "03f0:2754"), dev(t, "samsung-scx4300-mfp", "04e8:342e")
 	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
 	h.reportOn(t, "n1", "ippusb-mfp")
@@ -1848,137 +1487,9 @@ func TestControlPlaneRestartUnlistedNode(t *testing.T) {
 	}
 }
 
-func TestTooManyNodes(t *testing.T) {
-	nodes := []string{"n1", "n2", "n3", "n4", "n5"}
-	nb := newNodeBackend(nodes...)
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-	var printers []config.Printer
-	for i, n := range nodes {
-		d := catalog.Fixture("ippusb-mfp").Devices[0]
-		d.Serial = fmt.Sprint("S", i)
-		printers = append(printers, usbPrinter(n, d))
-		h.reportOn(t, n, "ippusb-mfp", func(r *device.AgentReport) { r.Inventory.Devices[0].Serial = d.Serial })
-	}
-	h.c.ConfigApplied(cfgOf(printers), "e")
-	s := h.step()
-	i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "nodes" })
-	if i < 0 || s.Reconcile[i].OK || !strings.Contains(s.Reconcile[i].Message, "n5 are left out") {
-		t.Fatalf("reconcile %+v", s.Reconcile)
-	}
-	// The backend gets only what fits its slots; the left-out printer says so.
-	if specs := h.b.last(t); len(specs) != 4 || specs[3].Node != "n4" {
-		t.Fatalf("specs %+v, want n1-n4", specs)
-	}
-	p := printerStatus(t, s, "n5")
-	wantEntry(t, p.Phase, p.Message, "error", msgLeftOut)
-	wantEntry(t, printerStatus(t, s, "n1").Phase, "", "deploying", "*")
-
-	// A node that sorts first but is new does not evict a node already served.
-	nb.mu.Lock()
-	nb.nodes = append([]string{"n0"}, nodes...)
-	nb.mu.Unlock()
-	d := catalog.Fixture("ippusb-mfp").Devices[0]
-	d.Serial = "S-new"
-	h.reportOn(t, "n0", "ippusb-mfp", func(r *device.AgentReport) { r.Inventory.Devices[0].Serial = d.Serial })
-	h.c.ConfigApplied(cfgOf(append(printers, usbPrinter("n0", d))), "e2")
-	h.step()
-	var got []string
-	for _, sp := range h.b.last(t) {
-		got = append(got, sp.Node)
-	}
-	if !slices.Equal(got, []string{"n1", "n2", "n3", "n4"}) {
-		t.Fatalf("specs for %v, want the served nodes kept", got)
-	}
-}
-
-// TestNoConfigProbesCapped: with no config, probes fit the backend's slots.
-func TestNoConfigProbesCapped(t *testing.T) {
-	nb := newNodeBackend("n1", "n2", "n3", "n4", "n5")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-	h.c.ConfigMissing()
-	s := h.step()
-	if specs := h.b.last(t); len(specs) != maxWorkloads {
-		t.Fatalf("%d probe specs, want %d", len(specs), maxWorkloads)
-	}
-	for _, r := range s.Reconcile {
-		if !r.OK {
-			t.Errorf("item %+v failed", r)
-		}
-	}
-}
-
-// TestProbeSpecsDroppedFirst: probe-only nodes give way to nodes with devices
-// when the slots run out, and no nodes item is set for them.
-func TestProbeSpecsDroppedFirst(t *testing.T) {
-	nodes := []string{"n1", "n2", "n3", "n4", "n5"}
-	nb := newNodeBackend(nodes...)
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-	var printers []config.Printer
-	for i, n := range []string{"n1", "n2", "n4", "n5"} {
-		d := catalog.Fixture("ippusb-mfp").Devices[0]
-		d.Serial = fmt.Sprint("S", i)
-		printers = append(printers, usbPrinter(n, d))
-		h.reportOn(t, n, "ippusb-mfp", func(r *device.AgentReport) { r.Inventory.Devices[0].Serial = d.Serial })
-	}
-	h.reportOn(t, "n3", "no-printer")
-	h.c.ConfigApplied(cfgOf(printers), "e")
-	s := h.step()
-	var got []string
-	for _, sp := range h.b.last(t) {
-		if sp.Mode == device.ModeProbe {
-			t.Errorf("probe spec for %s applied", sp.Node)
-		}
-		got = append(got, sp.Node)
-	}
-	if !slices.Equal(got, []string{"n1", "n2", "n4", "n5"}) {
-		t.Fatalf("specs for %v", got)
-	}
-	for _, r := range s.Reconcile {
-		if !r.OK {
-			t.Errorf("item %+v failed", r)
-		}
-	}
-}
-
-// TestApplyFailsOneWorkload: a backend error naming one workload marks only
-// that workload's item and printers, and the other workload's item stays ok.
-func TestApplyFailsOneWorkload(t *testing.T) {
-	nb := newNodeBackend("n1", "n2")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-	hp, sam := dev(t, "ippusb-mfp", "03f0:2754"), dev(t, "samsung-scx4300-mfp", "04e8:342e")
-	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("hp", hp), usbPrinter("samsung", sam)}), "e")
-	h.reportOn(t, "n1", "ippusb-mfp")
-	h.reportOn(t, "n2", "samsung-scx4300-mfp")
-	h.b.applyErr = device.WorkloadErrors{"n2": errors.New("denied by admission")}
-	s := h.step()
-	p := printerStatus(t, s, "samsung")
-	if p.Phase != "error" || !strings.Contains(p.Message, "denied by admission") {
-		t.Fatalf("samsung %s %q, want the n2 error", p.Phase, p.Message)
-	}
-	if p := printerStatus(t, s, "hp"); p.Phase == "error" {
-		t.Fatalf("hp %s %q, want it unaffected", p.Phase, p.Message)
-	}
-	items := map[string]bool{}
-	for _, r := range s.Reconcile {
-		items[r.Item] = r.OK
-	}
-	if ok, set := items["workload/n2"]; !set || ok || !items["workload/n1"] {
-		t.Fatalf("reconcile %+v", s.Reconcile)
-	}
-	// n2 recovers: its item clears.
-	h.b.applyErr = nil
-	h.clock.add(retryDelay(1))
-	s = h.step()
-	for _, r := range s.Reconcile {
-		if !r.OK {
-			t.Fatalf("item %+v still failed", r)
-		}
-	}
-}
-
 func TestStaleWorkloadItemCleared(t *testing.T) {
 	nb := newNodeBackend("n1", "n2")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true})
 	h.c.ConfigMissing()
 	h.b.applyErr = errors.New("quota")
 	h.step()
@@ -2004,47 +1515,6 @@ func workloadNodes(s apitypes.Status) []string {
 		out = append(out, w.Node)
 	}
 	return out
-}
-
-// TestUpgradeFromSingleWorkload: after the upgrade that adds the nodes
-// ClusterRole, the backend still observes the old unpinned slot 0 as workload
-// "" and its old agent reports as "". With one listed node, that report is
-// the node's: the first Apply pins the full spec to it, with no probe spec in
-// between.
-func TestUpgradeFromSingleWorkload(t *testing.T) {
-	nb := newNodeBackend("n1")
-	nb.set(running())
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-	sam := dev(t, "samsung-scx4300-mfp", "04e8:342e")
-	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("samsung", sam)}), "e")
-	h.report(t, "samsung-scx4300-mfp")
-	h.step()
-	h.report(t, "samsung-scx4300-mfp")
-	h.step()
-	for i, specs := range h.b.applies() {
-		for _, sp := range specs {
-			if sp.Mode == device.ModeProbe || sp.Node != "n1" || len(sp.Printers) != 1 {
-				t.Fatalf("Apply %d: spec %+v, want the full spec pinned to n1", i, sp)
-			}
-		}
-	}
-	wantApplies(t, h.b, 1)
-}
-
-// notifyBackend is a device.Notifier: Notify hands its callbacks to the test.
-type notifyBackend struct {
-	*fakeBackend
-	cbs chan notifyCallbacks
-}
-
-type notifyCallbacks struct {
-	changed  func()
-	degraded func(string)
-}
-
-func (n *notifyBackend) Notify(ctx context.Context, changed func(), degraded func(string)) {
-	n.cbs <- notifyCallbacks{changed, degraded}
-	<-ctx.Done()
 }
 
 // watchFake is a PrinterWatcher: Watch returns err at once when set, else
@@ -2322,47 +1792,6 @@ func TestCapsRetryBackoff(t *testing.T) {
 	}
 }
 
-func TestNotifierWakesAndDegrades(t *testing.T) {
-	nb := &notifyBackend{fakeBackend: &fakeBackend{}, cbs: make(chan notifyCallbacks, 1)}
-	h := newHarness(t, Options{Backend: nb})
-	h.c.ConfigApplied(simConfig(), "e")
-	h.run(t)
-	var cb notifyCallbacks
-	select {
-	case cb = <-nb.cbs:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not start Notify")
-	}
-	n := h.settle(t)
-	cb.changed()
-	deadline := time.Now().Add(time.Second)
-	for h.observes() == n {
-		if time.Now().After(deadline) {
-			t.Fatal("no step within 1 s of a backend notification")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	item := func() apitypes.ReconcileItem {
-		for _, r := range h.c.Current().Reconcile {
-			if r.Item == "backend-events" {
-				return r
-			}
-		}
-		t.Fatal("no backend-events item")
-		return apitypes.ReconcileItem{}
-	}
-	cb.degraded("A; B")
-	cb.degraded("B")
-	if r := item(); r.OK || r.Message != "B" {
-		t.Fatalf("item %+v, want failed with B", r)
-	}
-	cb.degraded("")
-	if r := item(); !r.OK || r.Message != "" {
-		t.Fatalf("item %+v, want ok", r)
-	}
-}
-
 // The loop wakes on its own when the agent goes silent.
 func TestSilenceAfterReport(t *testing.T) {
 	h := mfpHarness(t, Options{USBAvailable: true}, nil)
@@ -2383,50 +1812,8 @@ func TestSilenceAfterReport(t *testing.T) {
 	}
 }
 
-func TestReplugDeadline(t *testing.T) {
-	r := newReplug(t, BackendK8s)
-	r.send("pod", 4, 5, nil)
-	if want := t0.Add(replugDelay); !r.h.c.next.Equal(want) {
-		t.Fatalf("deadline %v, want %v", r.h.c.next, want)
-	}
-	r.want(0)
-	r.h.clock.set(t0, replugDelay)
-	r.h.step()
-	r.want(1)
-}
-
-// A config that binds an already reported device makes the next identical
-// heartbeat create a replug key, which must wake the loop to record its deadline.
-func TestHeartbeatNewLossKeyWakes(t *testing.T) {
-	rb := &restartBackend{fakeBackend: &fakeBackend{}}
-	h := newHarness(t, Options{Backend: rb, BackendName: BackendK8s, USBAvailable: true})
-	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
-	h.c.ConfigMissing()
-	att := mfpDevice(t)
-	appeared := func(r *device.AgentReport) { r.Attached, r.ProbeNodes = []device.USBDevice{att}, []string{} }
-	h.report(t, "none", appeared)
-	h.step()
-	h.c.ConfigApplied(cfgOf([]config.Printer{usbPrinter("printer", att)}), "e")
-	h.step()
-	drain(h.c.wake)
-	h.clock.add(10 * time.Second)
-	h.report(t, "none", appeared)
-	if len(h.c.wake) != 1 {
-		t.Fatal("a heartbeat that created a replug key did not poke the loop")
-	}
-	h.step()
-	if want := t0.Add(10*time.Second + replugDelay); !h.c.next.Equal(want) {
-		t.Fatalf("deadline %v, want %v", h.c.next, want)
-	}
-	h.clock.set(t0, 10*time.Second+replugDelay)
-	h.step()
-	if rb.count() != 1 {
-		t.Fatalf("%d restarts at the replug deadline, want 1", rb.count())
-	}
-}
-
 func TestUnreachableQueueDeadline(t *testing.T) {
-	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+	h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 	h.b.set(device.Observation{Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
 	h.c.ConfigApplied(mfpConfig(t, "samsung-scx4300-mfp"), "e")
 	h.report(t, "samsung-scx4300-mfp", func(r *device.AgentReport) {
@@ -2462,29 +1849,6 @@ func TestApplyRetryBackoff(t *testing.T) {
 	wantApplies(t, h.b, 3)
 	if !h.c.next.IsZero() || h.c.failCount != 0 {
 		t.Fatalf("deadline %v, %d fails after a success", h.c.next, h.c.failCount)
-	}
-}
-
-func TestNodeListBlipRetry(t *testing.T) {
-	nb := newNodeBackend("n1")
-	nb.nodesErr = errors.New("list nodes: etcd timeout")
-	h := newHarness(t, Options{Backend: nb, BackendName: BackendK8s, USBAvailable: true})
-	h.c.ConfigMissing()
-	h.step()
-	if want := t0.Add(30 * time.Second); !h.c.next.Equal(want) {
-		t.Fatalf("deadline %v, want %v", h.c.next, want)
-	}
-	h.clock.set(h.c.next, 0)
-	h.step()
-	if want := t0.Add(90 * time.Second); !h.c.next.Equal(want) {
-		t.Fatalf("deadline %v, want %v", h.c.next, want)
-	}
-	nb.mu.Lock()
-	nb.nodesErr = nil
-	nb.mu.Unlock()
-	h.step()
-	if !h.c.next.IsZero() || h.c.blipCount != 0 {
-		t.Fatalf("deadline %v, blip count %d after the list answered", h.c.next, h.c.blipCount)
 	}
 }
 
@@ -2769,7 +2133,7 @@ func TestWatchers(t *testing.T) {
 		}
 	})
 	t.Run("ipp-usb: polled, never watched", func(t *testing.T) {
-		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendK8s})
+		h := newHarness(t, Options{USBAvailable: true, BackendName: BackendDevices})
 		h.c.ConfigApplied(mfpConfig(t, "ippusb-mfp"), "e")
 		h.b.set(running())
 		h.report(t, "ippusb-mfp", func(r *device.AgentReport) {
@@ -2804,4 +2168,218 @@ func TestWatchers(t *testing.T) {
 			t.Fatalf("watch calls %d, scanner queries %d -> %d after a direct step", w.count(), st, h.count(h.statusCalls, testScannerURL))
 		}
 	})
+}
+
+// officeHarness is the office node reporting as device container "n1" with
+// every entry served and reachable.
+func officeHarness(t *testing.T, mod ...func(*device.AgentReport)) *harness {
+	t.Helper()
+	nb := newNodeBackend("n1")
+	h := newHarness(t, Options{Backend: nb, BackendName: BackendDevices, USBAvailable: true, AgentWait: 5 * time.Second})
+	h.c.ConfigApplied(officeConfig(t), "e")
+	h.b.set(device.Observation{Workload: "n1", Phase: device.PhaseRunning, HostIP: "192.168.1.20"})
+	h.reportOn(t, "n1", "office", append([]func(*device.AgentReport){func(r *device.AgentReport) { r.Services = officeServices() }, samsungQueue}, mod...)...)
+	h.step()
+	return h
+}
+
+// The desired state carries the spec, the panel's work in flight and Recheck;
+// Busy wakes a held report on each change of the activity set.
+func TestDesiredStateBusy(t *testing.T) {
+	h := officeHarness(t)
+	ds := h.reportOn(t, "n1", "office")
+	if ds.Spec == nil || ds.Spec.Hash != ds.Hash || ds.Spec.Node != "n1" || ds.Activity == nil || len(ds.Activity) != 0 {
+		t.Fatalf("desired state %+v", ds)
+	}
+	heldReport := func(version string) <-chan device.DesiredState {
+		ch := make(chan device.DesiredState, 1)
+		go func() {
+			r, _ := h.c.AgentReport(context.Background(), device.AgentReport{PodUID: "pod", Workload: "n1", Inventory: catalog.Fixture("office"), Wait: true, DesiredVersion: version})
+			ch <- r
+		}()
+		return ch
+	}
+	answer := func(ch <-chan device.DesiredState) device.DesiredState {
+		t.Helper()
+		select {
+		case r := <-ch:
+			return r
+		case <-time.After(3 * time.Second):
+			t.Fatal("held report not woken")
+		}
+		return device.DesiredState{}
+	}
+	ch := heldReport(ds.Version)
+	done := h.c.Busy(device.ActivityUpload, "samsung")
+	got := answer(ch)
+	if want := []device.Activity{{Kind: device.ActivityUpload, ID: "samsung"}}; !reflect.DeepEqual(got.Activity, want) {
+		t.Fatalf("activity %+v, want %+v", got.Activity, want)
+	}
+	scan := h.c.Busy(device.ActivityScan, "hp-scan")
+	again := h.c.Busy(device.ActivityUpload, "samsung") // a second upload: same set
+	got = h.reportOn(t, "n1", "office")
+	if want := []device.Activity{{Kind: device.ActivityScan, ID: "hp-scan"}, {Kind: device.ActivityUpload, ID: "samsung"}}; !reflect.DeepEqual(got.Activity, want) {
+		t.Fatalf("activity %+v, want %+v sorted", got.Activity, want)
+	}
+	done()
+	done() // idempotent: the second upload still counts
+	if got2 := h.reportOn(t, "n1", "office"); got2.Version != got.Version {
+		t.Fatalf("activity after one of two uploads ended: %+v", got2.Activity)
+	}
+	scan()
+	cur := h.reportOn(t, "n1", "office")
+	ch = heldReport(cur.Version)
+	again()
+	if got = answer(ch); len(got.Activity) != 0 || got.Version != ds.Version {
+		t.Fatalf("activity %+v after every done, want none and the first version", got.Activity)
+	}
+	h.c.Busy(device.ActivityUpload, "no-such-printer")() // unknown: a no-op
+	if got := h.reportOn(t, "n1", "office"); got.Version != ds.Version {
+		t.Fatalf("an unknown id changed the desired state: %+v", got.Activity)
+	}
+}
+
+// drain is a pending service restart of the office container.
+func officeDrain() device.Drain {
+	since := t0.Add(time.Minute)
+	return device.Drain{
+		Scope: "ipp-usb", Reason: "ipp-usb configuration changed", Since: since, Deadline: since.Add(device.DrainDeadline),
+		Held: []string{}, Refused: []string{"hp"}, Scanners: []string{"hp-scan"},
+		Waiting: []device.Activity{
+			{Kind: device.ActivityJob, Service: "HP OfficeJet Pro 8020 [USB]", Job: 7},
+			{Kind: device.ActivityJob, ID: "hp", Job: 7}, // the same job, from a failed subscription
+			{Kind: device.ActivityJob, Service: "Elsewhere", Job: 3},
+			{Kind: device.ActivityScan, Service: "HP OfficeJet Pro 8020 [USB] scanner"},
+			{Kind: device.ActivityUpload, ID: "samsung"},
+		},
+		Unfollowed: []string{"jobs on Elsewhere cannot be read: timeout"},
+	}
+}
+
+func TestRestartsInStatus(t *testing.T) {
+	h := officeHarness(t, func(r *device.AgentReport) { r.Drains = []device.Drain{officeDrain()} })
+	s := h.step()
+	validateStatus(t, s)
+	if len(s.Workloads) != 1 || s.Workloads[0].Node != "n1" {
+		t.Fatalf("workloads %+v", s.Workloads)
+	}
+	d := officeDrain()
+	want := []apitypes.StatusRestart{{
+		Scope: "ipp-usb", Reason: d.Reason, Since: d.Since, Deadline: d.Deadline,
+		Held: []string{}, Refused: []string{"hp"}, Scanners: []string{"hp-scan"},
+		Waiting: []apitypes.StatusRestartWait{
+			{Kind: device.ActivityJob, ID: "hp", Name: "hp", Job: 7},
+			{Kind: device.ActivityJob, Name: "Elsewhere", Job: 3},
+			{Kind: device.ActivityScan, ID: "hp-scan", Name: "hp-scan"},
+			{Kind: device.ActivityUpload, ID: "samsung", Name: "samsung"},
+		},
+		Unfollowed: d.Unfollowed,
+	}}
+	if got := s.Workloads[0].Restarts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("restarts\n%+v\nwant\n%+v", got, want)
+	}
+
+	// A silent container shows no restarts and refuses nothing.
+	if got := h.c.Refuse(device.ActivityUpload, "hp"); got != "hp restarts once the work in progress ends; try again after the restart" {
+		t.Fatalf("Refuse = %q", got)
+	}
+	h.clock.add(agentGap)
+	s = h.step()
+	if got := s.Workloads[0].Restarts; got == nil || len(got) != 0 {
+		t.Fatalf("silent workload restarts %+v, want []", got)
+	}
+	if got := h.c.Refuse(device.ActivityUpload, "hp"); got != "" {
+		t.Fatalf("silent workload Refuse = %q", got)
+	}
+}
+
+func TestRefuse(t *testing.T) {
+	h := officeHarness(t, func(r *device.AgentReport) { r.Drains = []device.Drain{officeDrain()} })
+	for _, tc := range []struct {
+		kind, id string
+		refused  bool
+	}{
+		{device.ActivityUpload, "hp", true},
+		{device.ActivityUpload, "samsung", false},
+		{device.ActivityScan, "hp-scan", true},
+		{device.ActivityScan, "samsung-scan", false},
+		{device.ActivityScan, "hp", false}, // a printer id is not a scanner
+		{device.ActivityUpload, "no-such-printer", false},
+	} {
+		got := h.c.Refuse(tc.kind, tc.id)
+		if want := tc.id + " restarts once the work in progress ends; try again after the restart"; tc.refused && got != want || !tc.refused && got != "" {
+			t.Errorf("Refuse(%s, %s) = %q, refused %v", tc.kind, tc.id, got, tc.refused)
+		}
+	}
+	h.reportOn(t, "n1", "office", func(r *device.AgentReport) { r.Services = officeServices() }, samsungQueue)
+	if got := h.c.Refuse(device.ActivityUpload, "hp"); got != "" {
+		t.Fatalf("Refuse after the drain ended = %q", got)
+	}
+}
+
+func TestUSBAccessItem(t *testing.T) {
+	item := func(s apitypes.Status) (apitypes.ReconcileItem, bool) {
+		i := slices.IndexFunc(s.Reconcile, func(r apitypes.ReconcileItem) bool { return r.Item == "usb-access/n1" })
+		if i < 0 {
+			return apitypes.ReconcileItem{}, false
+		}
+		return s.Reconcile[i], true
+	}
+	h := officeHarness(t)
+	if _, ok := item(h.c.Current()); ok {
+		t.Fatal("usb-access item set without denied devices")
+	}
+	h.reportOn(t, "n1", "office", func(r *device.AgentReport) { r.USBDenied = []string{"001/004", "001/005"} })
+	it, ok := item(h.step())
+	if !ok || it.OK || !strings.HasPrefix(it.Message, "2 USB device(s) at 001/004, 001/005 cannot be opened in device container n1, which runs as uid 65532. Docker/Podman:") ||
+		!strings.Contains(it.Message, "group_add") || !strings.Contains(it.Message, "device_ownership_from_security_context") {
+		t.Fatalf("usb-access item %+v", it)
+	}
+	h.reportOn(t, "n1", "office", func(r *device.AgentReport) { r.USBDenied = []string{} })
+	if it, ok := item(h.step()); !ok || !it.OK || it.Message != "" {
+		t.Fatalf("usb-access item %+v, want cleared", it)
+	}
+
+	// The workload leaving the set clears it too.
+	h.reportOn(t, "n1", "office", func(r *device.AgentReport) { r.USBDenied = []string{"001/004"} })
+	h.step()
+	nb := h.c.backend.(*nodeBackend)
+	nb.mu.Lock()
+	nb.nodes = nil
+	nb.mu.Unlock()
+	h.c.ConfigMissing() // its spec no longer serves a device
+	h.b.set()           // and the backend no longer sees it
+	h.clock.add(pendingWait)
+	h.step()
+	s := h.step()
+	if slices.Contains(workloadNodes(s), "n1") {
+		t.Fatalf("workloads %v, want n1 gone", workloadNodes(s))
+	}
+	if it, ok := item(s); !ok || !it.OK {
+		t.Fatalf("usb-access item %+v after the workload left, want cleared", it)
+	}
+}
+
+// A node-list or Observe error has no event when it clears: the loop retries
+// on the Apply backoff and stops once the backend answers.
+func TestObserveErrorRetry(t *testing.T) {
+	h := newHarness(t, Options{BackendName: BackendDevices, USBAvailable: true})
+	h.b.obsErr = errors.New("observe: boom")
+	h.c.ConfigMissing()
+	h.step()
+	if want := t0.Add(30 * time.Second); !h.c.next.Equal(want) {
+		t.Fatalf("deadline %v, want %v", h.c.next, want)
+	}
+	h.clock.set(h.c.next, 0)
+	h.step()
+	if want := t0.Add(90 * time.Second); !h.c.next.Equal(want) {
+		t.Fatalf("deadline %v, want %v", h.c.next, want)
+	}
+	h.b.mu.Lock()
+	h.b.obsErr = nil
+	h.b.mu.Unlock()
+	h.step()
+	if !h.c.next.IsZero() || h.c.obsFails != 0 {
+		t.Fatalf("deadline %v, fails %d after Observe answered", h.c.next, h.c.obsFails)
+	}
 }

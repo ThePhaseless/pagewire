@@ -1,5 +1,5 @@
 // Self-test for images/driver/patches/pappl-retrofit-filter-reap.patch.
-// Built twice in images/driver/Dockerfile: with RUN_CHAIN=_prFilterChain, the patched
+// Built twice in images/device/Dockerfile (stage pappl-base): with RUN_CHAIN=_prFilterChain, the patched
 // libpappl-retrofit function, and with RUN_CHAIN=cfFilterChain, as pappl-retrofit 1.0b3's
 // _prFilter() called the chain from the job thread.
 //

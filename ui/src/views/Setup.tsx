@@ -823,11 +823,11 @@ function Devices({
   if (!setup.usbResourceConfigured) {
     return (
       <Card title={s.detect.noUsbTitle}>
-        {setup.backend === "k8s" ? (
+        {setup.backend === "devices" ? (
           <>
-            <p>{s.detect.k8sIntro}</p>
+            <p>{s.detect.devicesIntro}</p>
             <ul>
-              {s.detect.k8sSteps.map((t) => (
+              {s.detect.devicesSteps.map((t) => (
                 <li key={t}>{t}</li>
               ))}
             </ul>

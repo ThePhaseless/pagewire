@@ -29,6 +29,7 @@ import type {
   ScannerConnect,
   Status as StatusDTO,
   StatusPrinter,
+  StatusRestart,
   StatusScanner,
   StatusWorkload,
   USBDevice,
@@ -76,6 +77,9 @@ function formatTime(iso: string): string | null {
   const ms = Date.parse(iso);
   return ms > 0 ? dateFormat.format(ms) : null;
 }
+
+// The copy is English, so lists join the English way.
+const listFormat = new Intl.ListFormat("en", { type: "conjunction" });
 
 /** IPP printer-state-reasons keyword to plain words; "none" yields null. */
 export function reasonText(keyword: string): string | null {
@@ -646,6 +650,8 @@ function ScansCard({ scanners }: { scanners: StatusScanner[] }) {
 
 function reconcileLabel(item: string) {
   if (item.startsWith("workload/")) return t.reconcile.workload(item.slice("workload/".length));
+  if (item.startsWith("usb-access/"))
+    return t.reconcile.usbAccess(item.slice("usb-access/".length));
   return t.reconcile.items[item] ?? item;
 }
 
@@ -713,6 +719,37 @@ function workloadProblems(
   if (status.phase === "error" && status.message && !shown.has(status.message))
     lines.push({ text: status.message, failed: true });
   return lines;
+}
+
+/** A pending restart: what it waits for, the printers whose new jobs it holds, and its deadline. */
+function RestartNotice({
+  restart: r,
+  label,
+  printers,
+}: {
+  restart: StatusRestart;
+  label: string;
+  printers: StatusPrinter[];
+}) {
+  const waiting = r.waiting.map((w) => t.restart.waiting[w.kind](w.job, w.name));
+  const held = r.held.map((id) => printers.find((p) => p.id === id)?.name ?? id);
+  const pending = t.restart.pending(
+    r.reason,
+    waiting.length > 0 ? listFormat.format(waiting) : null,
+  );
+  return (
+    <div className="status-message">
+      <p>{label ? `${label}: ${pending}` : pending}</p>
+      {held.length > 0 && <p>{t.restart.held(listFormat.format(held))}</p>}
+      <p>{t.restart.deadline(formatTime(r.deadline) ?? r.deadline)}</p>
+      {r.unfollowed.map((u, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a fixed list per Status
+        <p key={i} className="status-subtle">
+          {t.restart.unfollowed(u)}
+        </p>
+      ))}
+    </div>
+  );
 }
 
 /** A rough height of a device card in lines: what it shows above its two disclosures. */
@@ -793,6 +830,16 @@ export function Status() {
             {p.text}
           </p>
         ))}
+      {status.workloads.flatMap((w) =>
+        w.restarts.map((r) => (
+          <RestartNotice
+            key={`${w.node}/${r.scope}`}
+            restart={r}
+            label={status.workloads.length > 1 && w.node ? t.workloadOn(w.node) : ""}
+            printers={status.printers}
+          />
+        )),
+      )}
       <div className="status-layout">
         <div className="status-main">
           {printers.length + scanners.length === 0 ? (

@@ -3,10 +3,12 @@ kind: Namespace
 metadata:
   name: printing
   labels:
-    # The device pod that pagewire renders uses hostNetwork (mDNS/DNS-SD and the IPP
-    # and eSCL ports on the node's LAN IP), which only the privileged Pod Security
-    # level allows. It does not mount host paths such as /sys and runs no privileged
-    # container. deploy/examples/admission-policy.yaml enforces that for this namespace,
-    # and also requires every container to drop ALL capabilities and forbids
-    # Unconfined seccomp and AppArmor profiles.
+    # Only the device DaemonSet (deploy/device) needs the privileged Pod Security
+    # level: it uses hostNetwork for mDNS/DNS-SD and the IPP and eSCL ports on the
+    # node's LAN IP. It mounts no host paths and runs no privileged container;
+    # deploy/examples/admission-policy.yaml enforces that for this namespace, and
+    # also requires every container to drop ALL capabilities and run with a
+    # read-only root. With the Multus or LoadBalancer variant
+    # (deploy/examples/device-multus.yaml, device-loadbalancer.yaml) no pod uses
+    # hostNetwork, and the namespace may use the baseline level instead.
     pod-security.kubernetes.io/enforce: privileged

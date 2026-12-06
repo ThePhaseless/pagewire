@@ -1,0 +1,53 @@
+# Variant: the device container on a second interface (Multus) instead of the
+# node's network. The pod keeps its cluster interface for reports to the panel and
+# gets net1 on the LAN, where mDNS/DNS-SD and the IPP and eSCL ports live. No pod
+# then needs hostNetwork, so the printing namespace may use the baseline Pod
+# Security level.
+#
+# Use it as a patch over deploy/device in your own kustomization:
+#   resources:
+#     - <path to pagewire>/deploy/device
+#   patches:
+#     - path: device-multus.yaml
+#
+# It needs Multus and a NetworkAttachmentDefinition named pagewire-lan in the
+# printing namespace, for example macvlan on the node's LAN interface (set master to
+# it; the range must be free addresses on that LAN):
+#   apiVersion: k8s.cni.cncf.io/v1
+#   kind: NetworkAttachmentDefinition
+#   metadata:
+#     name: pagewire-lan
+#     namespace: printing
+#   spec:
+#     config: |
+#       {
+#         "cniVersion": "0.3.1",
+#         "type": "macvlan",
+#         "master": "eth0",
+#         "mode": "bridge",
+#         "ipam": {"type": "host-local", "subnet": "192.0.2.0/24", "rangeStart": "192.0.2.200", "rangeEnd": "192.0.2.209"}
+#       }
+# With more than one USB node, give each node its own range (one
+# NetworkAttachmentDefinition per node, or a cluster-wide IPAM such as whereabouts).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: pagewire-device
+  namespace: printing
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pagewire-device
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: pagewire-lan
+    spec:
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      containers:
+        - name: device
+          env:
+            # mDNS and the advertised address use the LAN interface Multus adds.
+            - name: PAGEWIRE_INTERFACE
+              value: net1

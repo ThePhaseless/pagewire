@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+IFS= read -r PORT < env/PORT
+exec env SANE_CONFIG_DIR=/run/pagewire/sane.d: /usr/local/bin/airsaned --listen-port="$PORT" --hotplug=false --web-interface=false \
+  --options-file=/run/pagewire/airsane/options.conf --ignore-list=/run/pagewire/airsane/ignore.conf --access-file=/run/pagewire/airsane/access.conf

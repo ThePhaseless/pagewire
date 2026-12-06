@@ -191,7 +191,7 @@ function emptyConfig(name: string): Config {
 
 const setupOf = (devices: DetectedDevice[], over: Partial<SetupDTO> = {}): SetupDTO => ({
   required: true,
-  backend: "k8s",
+  backend: "devices",
   usbResourceConfigured: true,
   devices,
   eulas: [hplipEula],
@@ -1039,6 +1039,18 @@ describe("Setup wizard", () => {
     press("Detect again");
     expect(await screen.findByText(/Looking again/)).toBeTruthy();
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/setup/detect"))).toBe(true);
+  });
+
+  test("with no device container reporting it says how to run one", async () => {
+    mockServer(() => setupOf([], { usbResourceConfigured: false, eulas: [] }));
+    mount();
+    await heading("Choose devices");
+    expect(await screen.findByText("No USB devices available")).toBeTruthy();
+    expect(screen.getByText(/run a pagewire-device container/)).toBeTruthy();
+    expect(document.body.textContent).toContain("deploy/compose");
+    expect(document.body.textContent).toContain("deploy/device");
+    expect(screen.queryByText(/without Kubernetes/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Use a simulated printer" })).toBeTruthy();
   });
 
   test("no-USB path: prerequisites, then a simulated printer and scanner", async () => {

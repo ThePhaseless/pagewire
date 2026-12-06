@@ -74,6 +74,8 @@ type Printer struct {
 	Driver    string // "auto" when it was created with driver auto
 	Location  string
 	Caps      device.PrinterCaps // the options and current defaults the queue reports
+	// HoldNewJobs is true while printer-state-reasons lists hold-new-jobs.
+	HoldNewJobs bool
 }
 
 // Device is one Find-Devices entry.
@@ -188,7 +190,7 @@ func do(ctx context.Context, uri string, msg *goipp.Message) (*goipp.Message, er
 }
 
 var printerAttrs = append([]string{
-	"printer-id", "printer-name", "printer-uri-supported", AttrDeviceURI, AttrDriver, "printer-location",
+	"printer-id", "printer-name", "printer-uri-supported", AttrDeviceURI, AttrDriver, "printer-location", "printer-state-reasons",
 }, ippcaps.Requested...)
 
 // Printers lists every queue (Get-Printers).
@@ -201,26 +203,43 @@ func (c *Client) Printers(ctx context.Context) ([]Printer, error) {
 	}
 	var out []Printer
 	for _, g := range rsp.AttrGroups() { // one printer group per queue
-		if g.Tag != goipp.TagPrinterGroup {
-			continue
+		if g.Tag == goipp.TagPrinterGroup {
+			out = append(out, parsePrinter(g.Attrs))
 		}
-		a := g.Attrs
-		p := Printer{
-			Name: First(a, "printer-name"), DeviceURI: First(a, AttrDeviceURI), Driver: First(a, AttrDriver),
-			Location: First(a, "printer-location"), Caps: ippcaps.Parse(a),
-		}
-		if id := Ints(a, "printer-id"); len(id) > 0 {
-			p.ID = id[0]
-		}
-		for _, u := range all(a, "printer-uri-supported") {
-			if strings.HasPrefix(u, "ipp://") {
-				p.URI = u
-				break
-			}
-		}
-		out = append(out, p)
 	}
 	return out, nil
+}
+
+// Printer reads the queue at printerURI (Get-Printer-Attributes). Unlike
+// Get-Printers, PAPPL runs the driver's status callback first (at most once a
+// second, while the queue is idle), and pappl-retrofit's first one on a new
+// queue puts the driver's defaults back, sending no event.
+func (c *Client) Printer(ctx context.Context, printerURI string) (Printer, error) {
+	m := request(goipp.OpGetPrinterAttributes, "printer-uri", printerURI)
+	m.Operation.Add(keywords("requested-attributes", printerAttrs...))
+	rsp, err := do(ctx, printerURI, m)
+	if err != nil {
+		return Printer{}, fmt.Errorf("get-printer-attributes: %w", err)
+	}
+	return parsePrinter(rsp.Printer), nil
+}
+
+func parsePrinter(a goipp.Attributes) Printer {
+	p := Printer{
+		Name: First(a, "printer-name"), DeviceURI: First(a, AttrDeviceURI), Driver: First(a, AttrDriver),
+		Location: First(a, "printer-location"), Caps: ippcaps.Parse(a),
+		HoldNewJobs: slices.Contains(all(a, "printer-state-reasons"), "hold-new-jobs"),
+	}
+	if id := Ints(a, "printer-id"); len(id) > 0 {
+		p.ID = id[0]
+	}
+	for _, u := range all(a, "printer-uri-supported") {
+		if strings.HasPrefix(u, "ipp://") {
+			p.URI = u
+			break
+		}
+	}
+	return p
 }
 
 // FindDevices lists the devices the application's CUPS backends can see (PAPPL
@@ -351,6 +370,26 @@ func (c *Client) SetDefaults(ctx context.Context, printerURI string, attrs goipp
 		rest = slices.DeleteFunc(slices.Clone(rest), named)
 	}
 	return rejected, nil
+}
+
+// HoldNewJobs makes the queue at printerURI hold every job created from now
+// on (Hold-New-Jobs); raster streams are refused with not-accepting-jobs.
+// PAPPL answers not-possible when it already holds.
+func (c *Client) HoldNewJobs(ctx context.Context, printerURI string) error {
+	if _, err := do(ctx, printerURI, request(goipp.OpHoldNewJobs, "printer-uri", printerURI)); err != nil {
+		return fmt.Errorf("hold-new-jobs: %w", err)
+	}
+	return nil
+}
+
+// ReleaseHeldNewJobs releases the jobs the queue at printerURI held since
+// HoldNewJobs, except those with a job-hold-until (Release-Held-New-Jobs).
+// PAPPL answers not-possible when it does not hold.
+func (c *Client) ReleaseHeldNewJobs(ctx context.Context, printerURI string) error {
+	if _, err := do(ctx, printerURI, request(goipp.OpReleaseHeldNewJobs, "printer-uri", printerURI)); err != nil {
+		return fmt.Errorf("release-held-new-jobs: %w", err)
+	}
+	return nil
 }
 
 func notFound(err error) bool {

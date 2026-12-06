@@ -1,0 +1,93 @@
+# pagewire on one Docker or rootful Podman host, the device container with its
+# own address on the LAN (macvlan). See README "Deploying with Docker or Podman".
+#
+#   printf %s "$(openssl rand -hex 16)" > deploy/compose/agent-token
+#   PAGEWIRE_ALLOWED_HOSTS=print.example.com PAGEWIRE_DEVICE_NAME=$(hostname) \
+#     PAGEWIRE_USB_GID=$(getent group pagewire-usb | cut -d: -f3) \
+#     PAGEWIRE_LAN_PARENT=eth0 docker compose -f deploy/compose/compose.macvlan.yaml up -d
+#
+# The device answers mDNS on the LAN under its own address, as if it were a
+# machine of its own. The kernel isolates a macvlan address from its parent
+# host: the host itself cannot reach the device's LAN address (other machines
+# can). That is why the device also joins the bridge network pagewire, over
+# which it and the panel reach each other.
+#
+# The UI is served only through your reverse proxy: put it on the external
+# network ${PAGEWIRE_PROXY_NETWORK:-proxy} and route your host name to panel:8080.
+# Nothing of the panel is published.
+name: pagewire
+
+services:
+  panel:
+    image: ${PAGEWIRE_IMAGE:-ghcr.io/thephaseless/pagewire:main}
+    pull_policy: always
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - panel-data:/data
+    networks: [proxy, pagewire]
+    environment:
+      PAGEWIRE_ALLOWED_HOSTS: ${PAGEWIRE_ALLOWED_HOSTS:?set the host name your reverse proxy serves}
+      PAGEWIRE_AGENT_TOKEN_FILE: /run/secrets/agent_token
+    secrets: [agent_token]
+    restart: unless-stopped
+
+  device:
+    image: ${PAGEWIRE_DEVICE_IMAGE:-ghcr.io/thephaseless/pagewire-device:main}
+    pull_policy: always
+    networks:
+      lan:
+        ipv4_address: 192.168.1.250 # change: a free address on your LAN, outside its DHCP range
+        # A fixed name: with two networks, eth0 and eth1 follow no documented
+        # order. Needs Docker Engine 28.1 and Compose 2.36 or newer.
+        interface_name: lan0
+      pagewire: {}
+    # uid 65532 with no capabilities: the only mode the device image runs in (SECURITY.md).
+    user: "65532:65532"
+    # The host group a udev rule gives the USB device nodes (README, "USB access with Docker or Podman").
+    group_add: ["${PAGEWIRE_USB_GID:?the gid of the host group your udev rule gives the USB device nodes, see README}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # USB (major 189), read-write through the cgroup; the node tree stays read-only.
+    device_cgroup_rules: ["c 189:* rw"]
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb:ro
+      - device-data:/data
+      - /tmp # print spools, on disk
+    tmpfs: ["/run:mode=1777,size=64m"] # world-writable: every process runs as 65532
+    environment:
+      PAGEWIRE_PANEL_URL: http://panel:8081
+      PAGEWIRE_AGENT_TOKEN_FILE: /run/secrets/agent_token
+      PAGEWIRE_DEVICE_NAME: ${PAGEWIRE_DEVICE_NAME:?name this device host}
+      PAGEWIRE_INTERFACE: lan0 # mDNS and the advertise address on the LAN side
+    secrets: [agent_token]
+    # s6-svscan stops every service on SIGTERM well within this.
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+secrets:
+  agent_token:
+    file: ${PAGEWIRE_TOKEN_FILE:-./agent-token} # at least 32 characters; git-ignored
+
+networks:
+  proxy:
+    external: true
+    name: ${PAGEWIRE_PROXY_NETWORK:-proxy}
+  lan:
+    driver: macvlan
+    driver_opts:
+      parent: ${PAGEWIRE_LAN_PARENT:-eth0} # the host's LAN interface
+    ipam:
+      config:
+        # change: your LAN's subnet and gateway
+        - subnet: 192.168.1.0/24
+          gateway: 192.168.1.1
+  pagewire: {}
+
+volumes:
+  panel-data:
+  device-data:

@@ -333,7 +333,10 @@ export function Scan() {
   // Not `busy`: the button shows pending instead, so keyboard focus stays on it.
   const reportsRequired =
     caps !== undefined && required.every((k) => optionState(k, caps, "scanner").values.length > 0);
-  const canScan = available && connected && reportsRequired;
+  const restarting =
+    id !== undefined &&
+    (status?.workloads ?? []).some((w) => w.restarts.some((r) => r.scanners.includes(id)));
+  const canScan = available && connected && !restarting && reportsRequired;
   const shown = scans.find((s) => s.id === selectedId) ?? scans[0];
   const names = new Map(status?.scanners.map((s) => [s.id, s.name]));
 
@@ -450,6 +453,7 @@ export function Scan() {
           {otherRunning && !busy && (
             <p className="scan-subtle">{t.otherScanRunning(names.get(running.scanner))}</p>
           )}
+          {restarting && <p className="scan-subtle">{t.restarting}</p>}
           <div className="scan-submit">
             <Button
               variant="primary"

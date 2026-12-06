@@ -37,7 +37,7 @@ var Requested = []string{
 //
 // Confirmed against pappl/printer-ipp.c `_papplPrinterSetAttributes` at
 // PAPPL_COMMIT 6db8e137557ad84662e78d24fdb2a591c621f4ac (v1.4.12, the pin in
-// images/driver/Dockerfile): of the option defaults, its pattrs[] table lists
+// images/device/Dockerfile): of the option defaults, its pattrs[] table lists
 // exactly these (beside media-ready, media-col-ready and label, darkness,
 // speed, contact, location and Wi-Fi attributes), matched on name and value
 // tag. print-scaling-default has a handler branch but no pattrs[] row, so it is

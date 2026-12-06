@@ -62,6 +62,11 @@ export const printStrings = {
   /** Copies, then the labels of the paper size and sides when they are sent. */
   summary: (copies: number, parts: string[]) =>
     [`${copies} ${copies === 1 ? "copy" : "copies"}`, ...parts].join(" · "),
+  /** A pending restart of the printer's device container: new jobs are held, or refused. */
+  restart: {
+    held: "New jobs wait until the device restarts",
+    refused: "Restarting soon; printing resumes after the restart",
+  },
   sent: (name: string) => `Sent ${name} to the printer`,
   failed: (name: string) => `Could not print ${name}`,
   jobs: {

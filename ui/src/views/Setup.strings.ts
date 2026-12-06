@@ -59,11 +59,12 @@ export const setupStrings = {
     detectAgain: "Detect again",
     detecting: "Looking again. The list updates by itself.",
     noUsbTitle: "No USB devices available",
-    k8sIntro: "This server cannot reach USB devices yet. On Kubernetes pagewire needs:",
-    k8sSteps: [
-      "generic-device-plugin running on the node the devices are plugged into, sharing them as a resource such as devic.es/printer;",
-      "PAGEWIRE_USB_RESOURCE set to that resource name on the pagewire Deployment;",
-      "the printing namespace allowed to run privileged pods (host networking).",
+    devicesIntro:
+      "No device container has reported to this server yet. To use USB printers and scanners:",
+    devicesSteps: [
+      "run a pagewire-device container on each computer the devices are plugged into, with access to its USB devices (deploy/compose for Docker or Podman, deploy/device for Kubernetes);",
+      "give every device container the same agent token as this server, in PAGEWIRE_AGENT_TOKEN or PAGEWIRE_AGENT_TOKEN_FILE;",
+      "point each one at this server with PAGEWIRE_PANEL_URL.",
     ],
     simBackend:
       "This server runs without Kubernetes and has no USB device attached, so it cannot reach a real printer or scanner.",

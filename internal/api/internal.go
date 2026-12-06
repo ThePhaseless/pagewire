@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 
@@ -24,6 +25,12 @@ func (s *server) agentReport(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "bad-request", err.Error())
 		return
 	}
+	if rep.ReachAddress == "" {
+		// The address the device container reached the panel from.
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			rep.ReachAddress = host
+		}
+	}
 	ds, err := s.d.Agent.Report(r.Context(), rep)
 	if err != nil {
 		slog.Error("agent report", "err", err)
@@ -33,21 +40,16 @@ func (s *server) agentReport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ds)
 }
 
-// agentAuthorized compares the bearer token in constant time. No token
-// source, a failing one or an empty token refuses every request.
+// agentAuthorized compares the bearer token in constant time. No report
+// handler, or an empty or short configured token, refuses every request.
 func (s *server) agentAuthorized(r *http.Request) bool {
-	if s.d.Agent.Tokens == nil || s.d.Agent.Report == nil {
+	want := s.d.Agent.Token
+	if s.d.Agent.Report == nil || len(want) < MinAgentToken {
 		return false
 	}
-	// The header first: a request without a bearer token costs no token read.
 	scheme, got, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || got == "" || !strings.EqualFold(scheme, device.TokenScheme) {
 		return false
 	}
-	want, err := s.d.Agent.Tokens.AgentToken(r.Context())
-	if err != nil {
-		slog.Warn("agent token unavailable", "err", err)
-		return false
-	}
-	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }

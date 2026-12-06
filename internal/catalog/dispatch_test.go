@@ -291,3 +291,21 @@ func TestDecideCopiesDevice(t *testing.T) {
 		t.Error("Decide aliased the device")
 	}
 }
+
+func TestRestartCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		d    device.USBDevice
+		want bool
+	}{
+		{"ipp-usb", *first("ippusb-mfp"), true},
+		{"printer class", *first("brother-pcl-laser"), true},
+		{"sane index", *first("canon-lide-scanner"), true},
+		{"keyboard", device.USBDevice{VendorID: "046d", ProductID: "c31c", Interfaces: []device.USBInterface{{Class: 3, SubClass: 1, Protocol: 1}}}, false},
+		{"bare still image", device.USBDevice{VendorID: "1234", ProductID: "5678", Interfaces: []device.USBInterface{{Class: 6, SubClass: 1, Protocol: 1}}}, false},
+	} {
+		if got := Default().RestartCandidate(tc.d); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -3,7 +3,7 @@
 // device workload (Spec), the Backend interface and the agent protocol.
 //
 // Every type carries lowerCamel json tags; the same names are used in fixture
-// files, the probe output, the blob status file, the agent protocol and the API.
+// files, the probe output, the agent protocol and the API.
 package device
 
 import (
@@ -11,9 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -171,23 +169,23 @@ type BlobStatus struct {
 	Message string `json:"message"`
 }
 
-// Spec is one desired device workload: exactly what the renderer and sim.Apply
+// Spec is one desired device workload: exactly what the device container's planner and sim.Apply
 // read. The field order is part of the hash. The controller sorts Printers and
 // Scanners by ID, so the hash is stable.
 type Spec struct {
 	Mode     string        `json:"mode"` // ModeUSB | ModeSimulated | ModeProbe
-	Node     string        `json:"node"` // the node the workload is pinned to; "" in single-node, docker and sim
+	Node     string        `json:"node"` // the workload (device container name); "" in sim
 	Printers []PrinterSpec `json:"printers"`
 	Scanners []ScannerSpec `json:"scanners"`
 	Blobs    []BlobRef     `json:"blobs"`
-	Hash     string        `json:"hash"` // SpecHash(spec); written to the pod template, so a change rolls the pod
+	Hash     string        `json:"hash"` // SpecHash(spec); a change restarts the workload's services
 	// AcceptedEULAs are the config's accepted entries, with their text sha256,
 	// for the EULAs of Blobs, sorted by id. Accepting a licence changes the hash.
 	AcceptedEULAs []EULARef `json:"acceptedEulas"`
 }
 
 // PrinterSpec is one printer the workload serves. The PAPPL driver name is
-// not part of it (it travels in QueueSpec), so a driver change rolls no pod.
+// not part of it (it travels in QueueSpec), so a driver change restarts nothing.
 type PrinterSpec struct {
 	ID       string `json:"id"`
 	Family   string `json:"family"`   // catalog printer family id
@@ -255,12 +253,13 @@ type Observation struct {
 	Workload string `json:"workload"` // Spec.Node of the workload; "" for the node-less one
 	Phase    string `json:"phase"`    // PhaseAbsent | PhasePending | PhaseRunning | PhaseFailed
 	HostIP   string `json:"hostIp"`
-	Message  string `json:"message"`
-	// Unschedulable is set for pod condition PodScheduled=False with reason
-	// Unschedulable (for example no free USB resource); docker: no USB printer
-	// or scanner on the host.
+	// AdvertiseAddress is the address the device advertises; "" means HostIP.
+	AdvertiseAddress string `json:"advertiseAddress"`
+	Message          string `json:"message"`
+	// Unschedulable means the workload cannot run for lack of its USB
+	// devices; no current backend sets it.
 	Unschedulable bool `json:"unschedulable"`
-	// Endpoints: k8s and docker: always empty (derived from agent reports).
+	// Endpoints: devices: always empty (derived from agent reports).
 	// sim: one per served entry by ID; PrinterURI is set only for the ipp-usb
 	// and sim printer families and empty for PAPPL families, whose URI the
 	// controller takes from QueueResult.
@@ -278,73 +277,13 @@ type Backend interface {
 	Observe(ctx context.Context) ([]Observation, error)
 }
 
-// PodRestarter is an optional Backend capability, found by type assertion.
-// The k8s and docker backends implement it; sim does not.
-type PodRestarter interface {
-	// RestartPod restarts the workload named workload ("" is the node-less one).
-	RestartPod(ctx context.Context, workload string) error
-}
-
 // NodeLister is an optional Backend capability, found by type assertion. The
-// k8s backend implements it.
+// devices backend implements it.
 type NodeLister interface {
-	// USBNodes returns, sorted, the nodes that advertise the USB resource. An
-	// error wrapping ErrSingleNode means single-node mode (the nodes cannot be
-	// listed at all); any other error is transient, and the caller keeps its
-	// previous workload set and applies nothing until a list succeeds.
+	// USBNodes returns, sorted, the workloads (device containers) that serve
+	// USB devices. An error is transient: the caller keeps its previous
+	// workload set and applies nothing until a list succeeds.
 	USBNodes(ctx context.Context) ([]string, error)
-}
-
-// Notifier is an optional Backend capability, found by type assertion. The
-// k8s and docker backends implement it; sim does not, because its
-// observations change only inside Apply.
-type Notifier interface {
-	// Notify calls changed (no locks held, never blocking) whenever an Observe
-	// or USBNodes result may differ, and degraded(msg) when an event source is
-	// unavailable and a periodic re-check replaces it, until ctx is done. msg
-	// joins the problems of every degraded source; "" means none is left.
-	Notify(ctx context.Context, changed func(), degraded func(msg string))
-}
-
-// WorkloadErrors is an Apply error that failed only the workloads it names
-// (Spec.Node, "" for the node-less one); every other spec was applied. Any
-// other Apply error fails every workload.
-type WorkloadErrors map[string]error
-
-func (e WorkloadErrors) Error() string {
-	msgs := make([]string, 0, len(e))
-	for _, w := range slices.Sorted(maps.Keys(e)) {
-		msgs = append(msgs, e[w].Error())
-	}
-	return strings.Join(msgs, "; ")
-}
-
-// Unwrap lets errors.Is and errors.As see the workloads' errors.
-func (e WorkloadErrors) Unwrap() []error {
-	errs := make([]error, 0, len(e))
-	for _, w := range slices.Sorted(maps.Keys(e)) {
-		errs = append(errs, e[w])
-	}
-	return errs
-}
-
-// ErrSingleNode is wrapped by a NodeLister error that means single-node mode.
-var ErrSingleNode = errors.New("single-node mode")
-
-// AgentTokenSource is an optional Backend capability, found by type assertion.
-// The k8s and docker backends implement it; sim does not.
-type AgentTokenSource interface {
-	AgentToken(ctx context.Context) (string, error)
-}
-
-// USBDeviceSetter is an optional Backend capability, found by type assertion.
-// Every step that may Apply, the controller passes every bound USB device with
-// its current address; the docker backend gives each daemon the nodes of the
-// devices it serves, and no others. With beforeApply the backend holds devs
-// until the next successful Apply takes them with the new spec, so the worker
-// never pairs the old workload with the new devices; without, it takes them now.
-type USBDeviceSetter interface {
-	SetUSBDevices(devs []USBDevice, beforeApply bool)
 }
 
 // Option kinds: the user-facing options pagewire reads from devices. Printer

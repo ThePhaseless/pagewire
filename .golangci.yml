@@ -4,7 +4,7 @@ run:
   # Lint test/integration too; CI runs one golangci-lint step.
   build-tags:
     - integration
-    - docker
+    - static
 
 linters:
   default: standard
@@ -25,17 +25,17 @@ linters:
             - $all
           deny:
             - pkg: os/exec
-              desc: "pagewire never runs commands: use IPP, eSCL, D-Bus, the Kubernetes API or the Docker Engine API"
+              desc: "pagewire never runs commands: talk to daemons over IPP, eSCL, D-Bus or the s6 control FIFOs"
             - pkg: golang.org/x/sys/execabs
-              desc: "pagewire never runs commands: use IPP, eSCL, D-Bus, the Kubernetes API or the Docker Engine API"
+              desc: "pagewire never runs commands: talk to daemons over IPP, eSCL, D-Bus or the s6 control FIFOs"
     forbidigo:
       forbid:
         - pattern: ^(os|syscall)\.StartProcess$
-          msg: "pagewire never runs commands: use IPP, eSCL, D-Bus, the Kubernetes API or the Docker Engine API"
+          msg: "pagewire never runs commands: talk to daemons over IPP, eSCL, D-Bus or the s6 control FIFOs"
         - pattern: ^(syscall|unix)\.(Exec|ForkExec)$
-          msg: "pagewire never runs commands: use IPP, eSCL, D-Bus, the Kubernetes API or the Docker Engine API"
+          msg: "pagewire never runs commands: talk to daemons over IPP, eSCL, D-Bus or the s6 control FIFOs"
         - pattern: ^(syscall|unix)\.SYS_EXECVE(AT)?$
-          msg: "pagewire never runs commands: use IPP, eSCL, D-Bus, the Kubernetes API or the Docker Engine API"
+          msg: "pagewire never runs commands: talk to daemons over IPP, eSCL, D-Bus or the s6 control FIFOs"
       analyze-types: true
   exclusions:
     paths:

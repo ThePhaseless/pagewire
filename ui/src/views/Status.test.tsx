@@ -6,6 +6,7 @@ import {
   type Scan,
   type Status as StatusDTO,
   type StatusPrinter,
+  type StatusRestart,
   type StatusScanner,
   StatusSchema,
   type StatusWorkload,
@@ -164,6 +165,22 @@ function workload(over: Partial<StatusWorkload> = {}): StatusWorkload {
     message: "",
     advertised: [],
     blobs: [],
+    restarts: [],
+    ...over,
+  };
+}
+
+function restart(over: Partial<StatusRestart> = {}): StatusRestart {
+  return {
+    scope: "ipp-usb",
+    reason: "the ipp-usb quirks changed",
+    since: "2026-11-24T17:00:00Z",
+    deadline: "2026-11-24T17:30:00Z",
+    held: [],
+    refused: [],
+    scanners: [],
+    waiting: [],
+    unfollowed: [],
     ...over,
   };
 }
@@ -744,6 +761,86 @@ describe("Status view", () => {
     expect(within(sys).getByRole("link", { name: "Open Settings" }).getAttribute("href")).toBe(
       "/settings",
     );
+  });
+
+  test("a pending restart names what it waits for, the held printers and its deadline", async () => {
+    await renderWith(
+      status({
+        printers: [
+          printer(),
+          printer({ id: "samsung", name: "Samsung SCX-4300", device: scx4300 }),
+        ],
+        workloads: [
+          workload({
+            restarts: [
+              restart({
+                held: ["samsung", "gone"],
+                waiting: [
+                  { kind: "job", id: "hp", name: "HP OfficeJet Pro", job: 7 },
+                  { kind: "upload", id: "samsung", name: "Samsung SCX-4300", job: 0 },
+                  // Found only through a browsed instance: no id, the instance name.
+                  { kind: "scan", id: "", name: "HP OfficeJet Pro [5A1B2C]", job: 0 },
+                  { kind: "scan", id: "", name: "HP OfficeJet Pro [5A1B2C]", job: 0 },
+                ],
+                unfollowed: ["jobs on HP OfficeJet Pro [5A1B2C] cannot be read: timeout"],
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+    expect(
+      screen.getByText(
+        "Restart pending: the ipp-usb quirks changed. Waiting for job 7 on HP OfficeJet Pro, a document being sent to Samsung SCX-4300, the scan on HP OfficeJet Pro [5A1B2C], and the scan on HP OfficeJet Pro [5A1B2C].",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("New jobs on Samsung SCX-4300 and gone wait until the restart."),
+    ).toBeTruthy();
+    const deadline = new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(Date.parse("2026-11-24T17:30:00Z"));
+    expect(screen.getByText(`It restarts at ${deadline} at the latest.`)).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Cannot be checked: jobs on HP OfficeJet Pro [5A1B2C] cannot be read: timeout",
+      ),
+    ).toBeTruthy();
+  });
+
+  test("a restart with nothing to wait for names its workload when there are several", async () => {
+    await renderWith(
+      status({
+        workloads: [
+          workload({ node: "n1" }),
+          workload({
+            node: "n2",
+            restarts: [restart({ reason: "a USB device cannot be opened" })],
+          }),
+        ],
+      }),
+    );
+    expect(
+      screen.getByText("Devices on n2: Restart pending: a USB device cannot be opened."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/wait until the restart/)).toBeNull();
+    expect(screen.queryByText(/^Cannot be checked/)).toBeNull();
+  });
+
+  test("reconcile labels name USB access per device and the agent token", async () => {
+    const at = "2026-11-24T17:00:00Z";
+    await renderWith(
+      status({
+        reconcile: [
+          { item: "usb-access/kitchen", ok: false, message: "cannot be opened", at },
+          { item: "agent-token", ok: false, message: "too short", at },
+        ],
+      }),
+    );
+    const sys = card("System");
+    expect(within(sys).getByText("USB access (kitchen)")).toBeTruthy();
+    expect(within(sys).getByText("Agent token")).toBeTruthy();
   });
 
   test("the zero changedAt is not a date", async () => {

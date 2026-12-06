@@ -4,11 +4,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ThePhaseless/pagewire/internal/apitypes"
+	"github.com/ThePhaseless/pagewire/internal/device"
 	"github.com/ThePhaseless/pagewire/internal/scanning"
 )
 
@@ -176,5 +178,23 @@ func TestPostScanCapsUnavailable(t *testing.T) {
 	body := `{"scanner":"s1","source":"adf-duplex","resolution":300,"colorMode":"color","format":"pdf","intent":"photo"}`
 	if rec := e.do("POST", "/api/v1/scans", strings.NewReader(body)); rec.Code != 202 {
 		t.Fatalf("caps unavailable: %d %s, want the scan started", rec.Code, rec.Body)
+	}
+}
+
+func TestPostScanDeviceRestarting(t *testing.T) {
+	var asked []string
+	e := newEnv(t, func(d *Deps) {
+		d.Refuse = func(kind, id string) string {
+			asked = append(asked, kind+"/"+id)
+			return "MFP scanner restarts once the work in progress ends; try again after the restart"
+		}
+	})
+	e.scans.caps = samsungScanCaps
+	p := wantProblem(t, e.do("POST", "/api/v1/scans", strings.NewReader(scanBody)), 503, "device-restarting")
+	if !strings.Contains(p.Detail, "restarts once the work in progress ends") {
+		t.Fatalf("detail %q", p.Detail)
+	}
+	if !slices.Equal(asked, []string{device.ActivityScan + "/s1"}) || len(e.scans.List()) != 0 {
+		t.Fatalf("Refuse asked %v, scans %v", asked, e.scans.List())
 	}
 }

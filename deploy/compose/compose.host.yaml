@@ -1,0 +1,80 @@
+# pagewire on one Docker or rootful Podman host, the device container on the
+# host network. See README "Deploying with Docker or Podman".
+#
+#   printf %s "$(openssl rand -hex 16)" > deploy/compose/agent-token
+#   PAGEWIRE_ALLOWED_HOSTS=print.example.com PAGEWIRE_DEVICE_NAME=$(hostname) \
+#     PAGEWIRE_USB_GID=$(getent group pagewire-usb | cut -d: -f3) \
+#     docker compose -f deploy/compose/compose.host.yaml up -d
+#
+# The UI is served only through your reverse proxy: put it on the external
+# network ${PAGEWIRE_PROXY_NETWORK:-proxy} and route your host name to panel:8080.
+# Nothing publishes 8080. The one published port is the agent endpoint on
+# 127.0.0.1:8081, because a host-network container cannot reach a bridge-network
+# container by name; it is not the UI, and loopback is not on the LAN.
+#
+# More USB hosts: run only the device service there (docker compose up -d device)
+# with the same token, and point PAGEWIRE_PANEL_URL at the agent endpoint through
+# your proxy (https://..., routed to panel:8081), plus PAGEWIRE_REACH_ADDRESS set
+# to that host's LAN address so the panel can reach its printers.
+name: pagewire
+
+services:
+  panel:
+    image: ${PAGEWIRE_IMAGE:-ghcr.io/thephaseless/pagewire:main}
+    pull_policy: always
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - panel-data:/data
+    networks: [proxy, pagewire]
+    ports:
+      - "127.0.0.1:8081:8081" # the agent endpoint, for the host-network device
+    environment:
+      PAGEWIRE_ALLOWED_HOSTS: ${PAGEWIRE_ALLOWED_HOSTS:?set the host name your reverse proxy serves}
+      PAGEWIRE_AGENT_TOKEN_FILE: /run/secrets/agent_token
+    secrets: [agent_token]
+    restart: unless-stopped
+
+  device:
+    image: ${PAGEWIRE_DEVICE_IMAGE:-ghcr.io/thephaseless/pagewire-device:main}
+    pull_policy: always
+    network_mode: host
+    # uid 65532 with no capabilities: the only mode the device image runs in (SECURITY.md).
+    user: "65532:65532"
+    # The host group a udev rule gives the USB device nodes (README, "USB access with Docker or Podman").
+    group_add: ["${PAGEWIRE_USB_GID:?the gid of the host group your udev rule gives the USB device nodes, see README}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # USB (major 189), read-write through the cgroup; the node tree stays read-only.
+    device_cgroup_rules: ["c 189:* rw"]
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb:ro
+      - device-data:/data
+      - /tmp # print spools, on disk
+    tmpfs: ["/run:mode=1777,size=64m"] # world-writable: every process runs as 65532
+    environment:
+      PAGEWIRE_PANEL_URL: http://127.0.0.1:8081
+      PAGEWIRE_AGENT_TOKEN_FILE: /run/secrets/agent_token
+      PAGEWIRE_DEVICE_NAME: ${PAGEWIRE_DEVICE_NAME:?name this device host}
+    secrets: [agent_token]
+    # s6-svscan stops every service on SIGTERM well within this.
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+secrets:
+  agent_token:
+    file: ${PAGEWIRE_TOKEN_FILE:-./agent-token} # at least 32 characters; git-ignored
+
+networks:
+  proxy:
+    external: true
+    name: ${PAGEWIRE_PROXY_NETWORK:-proxy}
+  pagewire: {}
+
+volumes:
+  panel-data:
+  device-data:

@@ -34,3 +34,13 @@ func (c *Client) WatchJob(ctx context.Context, id int, changed func()) error {
 		Events: []string{ippnotify.EventJobStateChanged, ippnotify.EventJobCompleted},
 	}, func([]goipp.Attributes) { changed() })
 }
+
+// WatchJobs subscribes to job-state-changed and job-completed for every job
+// on the printer and calls changed after subscribing and on each batch of
+// events, until ctx ends. It returns as Watch does.
+func (c *Client) WatchJobs(ctx context.Context, changed func()) error {
+	return ippnotify.Watch(ctx, ippnotify.Target{
+		URI: c.uri, URIAttr: "printer-uri", Op: goipp.OpCreatePrinterSubscriptions,
+		Events: []string{ippnotify.EventJobStateChanged, ippnotify.EventJobCompleted},
+	}, func([]goipp.Attributes) { changed() })
+}

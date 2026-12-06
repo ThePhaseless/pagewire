@@ -16,13 +16,10 @@ processes. _prRasterPrepareJob() already ran the chain in a child
 (cfFilterPOpen()); both now run _prFilterChainAndReap() there, which makes the
 child a child subreaper and, after the chain, waits until every process the
 chain left behind has ended (the CUPS backend that the "Backend" filter
-starts). The application is PID 1 in its container, so without this each job
-left one zombie: the stray wait() above used to reap them by accident.
-That stray wait() also reaped processes orphaned outside a chain, such as a
-backend left by a device listing that _prCUPSDevList() kills after its
-timeout; those now stay zombies for the life of the container.
-shortcut: no init process reaps them; run the application under one (tini as
-PID 1) once such zombies pile up.
+starts). In pagewire's device container s6-svscan is PID 1 and reaps every
+process orphaned outside a chain, such as a backend left by a device listing
+that _prCUPSDevList() kills after its timeout; the chain child still reaps its
+own leftovers so the job ends only after them.
 
 The patch also serializes the walk over the shared spooling-conversion array
 in _prFilter(): a CUPS array keeps its iteration position in itself, so two
@@ -32,7 +29,7 @@ for input format ...") and abort.
 Upstream report, open and unfixed:
 https://github.com/OpenPrinting/pappl-retrofit/issues/36
 Drop this patch, images/driver/filter-chain-test.c and the filter chain test
-step in images/driver/Dockerfile once that issue is fixed: when pappl-retrofit
+step in images/device/Dockerfile once that issue is fixed: when pappl-retrofit
 no longer calls cfFilterChain() in a job thread, or cfFilterChain() waits for
 its own processes only, and the chain's leftover processes are reaped.
 

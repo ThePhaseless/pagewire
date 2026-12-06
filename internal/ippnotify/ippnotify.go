@@ -183,6 +183,7 @@ func subscribe(ctx context.Context, t Target, bo *backoff) (int, error) {
 			if errors.Is(err, errAnswered) {
 				answered++
 			}
+			// shortcut: an unreachable or restarting IPP server announces nothing; a push channel from the server would make it reactive
 			if err := sleep(ctx, bo.next()); err != nil {
 				return 0, err
 			}
@@ -229,12 +230,14 @@ func poll(ctx context.Context, t Target, id int, bo, gone *backoff, changed func
 		}
 		switch {
 		case errors.Is(err, errTransport):
+			// shortcut: an unreachable or restarting IPP server announces nothing; a push channel from the server would make it reactive
 			if err := sleep(ctx, bo.next()); err != nil {
 				return err
 			}
 			continue
 		case errors.Is(err, errGone):
 			if !answered { // gone at once: do not spin Create against a broken server
+				// shortcut: an unreachable or restarting IPP server announces nothing; a push channel from the server would make it reactive
 				if err := sleep(ctx, gone.next()); err != nil {
 					return err
 				}
@@ -281,6 +284,7 @@ func poll(ctx context.Context, t Target, id int, bo, gone *backoff, changed func
 			held = false
 		}
 		if !held && quick >= 3 { // the server ignores notify-wait
+			// shortcut: the server ignores notify-wait, so ippget falls back to its notify-get-interval; a server that holds Get-Notifications would make it reactive
 			d := time.Duration(min(max(orDefault(interval, 30), 5), 60)) * time.Second
 			if err := sleep(ctx, d); err != nil {
 				return err

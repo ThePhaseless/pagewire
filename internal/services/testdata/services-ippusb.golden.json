@@ -1,0 +1,20 @@
+{
+  "services": [
+    {
+      "name": "ipp-usb",
+      "kind": "ipp-usb",
+      "env": {},
+      "hash": "102668dab8ff785af4496356988ed46bb67b9e3cbe2a4bc3a10b8bfd4dc35757",
+      "printers": [
+        "printer"
+      ],
+      "scanners": [
+        "scanner"
+      ]
+    }
+  ],
+  "files": {
+    "/run/pagewire/ipp-usb/ipp-usb.conf": "[network]\n  http-min-port = 60000\n  http-max-port = 60009\n  dns-sd = enable\n  interface = all\n  ipv6 = enable\n\n[auth uid]\n  print, scan = *\n\n[logging]\n  device-log = error\n  main-log = info\n  console-log = info\n  console-color = disable\n",
+    "/run/pagewire/ipp-usb/quirks/pagewire.conf": "[*]\n  blacklist = true\n\n[03f0:2754]\n  blacklist = false\n"
+  }
+}

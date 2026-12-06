@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -14,14 +15,16 @@ import (
 
 	"github.com/goccy/go-yaml"
 
-	"github.com/ThePhaseless/pagewire/internal/backend/docker"
-	"github.com/ThePhaseless/pagewire/internal/backend/k8s"
 	"github.com/ThePhaseless/pagewire/internal/catalog"
+	"github.com/ThePhaseless/pagewire/internal/services"
 )
 
 const root = "../.."
 
-var dockerfiles = []string{"Dockerfile", "images/device/Dockerfile", "images/driver/Dockerfile"}
+var dockerfiles = []string{"Dockerfile", deviceFile}
+
+// deviceFile builds the device image and the driver bundles.
+const deviceFile = "images/device/Dockerfile"
 
 func read(t *testing.T, rel string) string {
 	t.Helper()
@@ -117,12 +120,14 @@ func TestToolchainPins(t *testing.T) {
 	}
 	goVersion, bunVersion := miseTool(t, "go"), miseTool(t, "bun")
 	check("Dockerfile", "golang", goVersion)
-	check("images/device/Dockerfile", "golang", goVersion)
-	check("images/driver/Dockerfile", "golang", goVersion)
+	check(deviceFile, "golang", goVersion)
 	check("Dockerfile", "oven/bun", bunVersion)
 }
 
-var digestRe = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+var (
+	digestRe    = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	driverRefRe = regexp.MustCompile(`^\$\{DRIVER_([A-Z]+)_REF:-scratch\}$`)
+)
 
 func TestFromLinesPinned(t *testing.T) {
 	for _, file := range dockerfiles {
@@ -137,6 +142,15 @@ func TestFromLinesPinned(t *testing.T) {
 			case s.image == "lists-${SOURCES_LISTS}":
 				if !declared["lists-local"] || !declared["lists-pushed"] {
 					t.Errorf("%s: FROM lists-${SOURCES_LISTS} before both lists-local and lists-pushed", file)
+				}
+			case s.image == "drivers-${DRIVERS}":
+				if !declared["drivers-local"] || !declared["drivers-pushed"] {
+					t.Errorf("%s: FROM drivers-${DRIVERS} before both drivers-local and drivers-pushed", file)
+				}
+			case driverRefRe.MatchString(s.image):
+				// A bundle CI pushed for this commit, by digest (never built with DRIVERS=local).
+				if m := driverRefRe.FindStringSubmatch(s.image); s.name != "pushed-driver-"+strings.ToLower(m[1]) {
+					t.Errorf("%s: FROM %s in stage %q, allowed only in pushed-driver-%s", file, s.image, s.name, strings.ToLower(m[1]))
 				}
 			case s.image != "scratch" && !declared[s.image] && !digestRe.MatchString(s.image):
 				t.Errorf("%s: FROM %s is neither scratch, an earlier stage nor pinned as tag@sha256:<digest>", file, s.image)
@@ -185,9 +199,13 @@ func TestAptPackageNames(t *testing.T) {
 }
 
 func TestHPLIPVersion(t *testing.T) {
-	m := regexp.MustCompile(`hplip=([0-9][0-9.]*[0-9])`).FindStringSubmatch(read(t, "images/driver/Dockerfile"))
+	s := findStage(parseDockerfile(t, deviceFile), "hplip-full")
+	if s == nil {
+		t.Fatalf("%s: no stage hplip-full", deviceFile)
+	}
+	m := regexp.MustCompile(`hplip=([0-9][0-9.]*[0-9])`).FindStringSubmatch(strings.Join(s.lines, "\n"))
 	if m == nil {
-		t.Fatal("images/driver/Dockerfile pins no hplip= version")
+		t.Fatalf("%s stage hplip-full pins no hplip= version", deviceFile)
 	}
 	pinned := m[1]
 	c, err := catalog.Load()
@@ -240,45 +258,85 @@ func hasSourcesStage(t *testing.T, file string) bool {
 	return findStage(parseDockerfile(t, file), "sources") != nil
 }
 
+// families returns the catalog's PAPPL families: id -> application.
+func families(t *testing.T) map[string]string {
+	t.Helper()
+	c, err := catalog.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, p := range c.Printers {
+		if p.Image != "" {
+			out[p.ID] = p.App
+		}
+	}
+	if len(out) == 0 {
+		t.Fatal("catalog has no driver images")
+	}
+	return out
+}
+
+// exposes reports whether an EXPOSE list holds port, alone or inside a lo-hi range.
+func exposes(ports []string, port int) bool {
+	for _, p := range ports {
+		lo, hi, isRange := strings.Cut(strings.TrimSuffix(p, "/tcp"), "-")
+		if !isRange {
+			hi = lo
+		}
+		a, errA := strconv.Atoi(lo)
+		b, errB := strconv.Atoi(hi)
+		if errA == nil && errB == nil && a <= port && port <= b {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCatalogFamiliesMatchImages(t *testing.T) {
 	c, err := catalog.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	driver := parseDockerfile(t, "images/driver/Dockerfile")
-	matrix := list(get(loadCI(t), "jobs", "build", "strategy", "matrix", "include"))
+	stages := parseDockerfile(t, deviceFile)
+	device := findStage(stages, "device")
+	if device == nil {
+		t.Fatalf("%s has no device target", deviceFile)
+	}
+	ports := exposed(device)
+	matrix := list(get(loadCI(t), "jobs", "build-drivers", "strategy", "matrix", "include"))
 	n := 0
 	for _, p := range c.Printers {
 		if p.Image == "" {
 			continue
 		}
 		n++
-		target, ok := strings.CutPrefix(p.Image, "pagewire-driver-")
-		if !ok {
-			t.Errorf("printer %s: image %q is not pagewire-driver-<target>", p.ID, p.Image)
+		family, ok := strings.CutPrefix(p.Image, "pagewire-driver-")
+		if !ok || family != p.ID {
+			t.Errorf("printer %s: image %q is not pagewire-driver-%s", p.ID, p.Image, p.ID)
 			continue
 		}
-		s := findStage(driver, target)
-		if s == nil {
-			t.Errorf("printer %s: images/driver/Dockerfile has no target %s", p.ID, target)
-		} else if ports := exposed(s); !slices.Equal(ports, []string{strconv.Itoa(p.Port)}) {
-			t.Errorf("driver target %s EXPOSE %v, catalog port %d", target, ports, p.Port)
+		for _, name := range []string{family + "-full", "driver-" + family} {
+			if findStage(stages, name) == nil {
+				t.Errorf("printer %s: %s has no stage %s", p.ID, deviceFile, name)
+			}
+		}
+		if !exposes(ports, p.Port) {
+			t.Errorf("device target EXPOSE %v lacks catalog port %d of %s", ports, p.Port, p.ID)
 		}
 		if !slices.ContainsFunc(matrix, func(e any) bool {
-			return str(get(e, "image")) == p.Image && str(get(e, "file")) == "images/driver/Dockerfile" && str(get(e, "target")) == target
+			return str(get(e, "image")) == p.Image && str(get(e, "file")) == deviceFile && str(get(e, "target")) == "driver-"+family
 		}) {
-			t.Errorf("printer %s: no build matrix entry {image: %s, file: images/driver/Dockerfile, target: %s}", p.ID, p.Image, target)
+			t.Errorf("printer %s: no build-drivers matrix entry {image: %s, file: %s, target: driver-%s}", p.ID, p.Image, deviceFile, family)
 		}
 	}
 	if n == 0 {
 		t.Fatal("catalog has no driver images")
 	}
-
-	device := findStage(parseDockerfile(t, "images/device/Dockerfile"), "device")
-	if device == nil {
-		t.Fatal("images/device/Dockerfile has no device target")
+	if len(matrix) != n {
+		t.Errorf("build-drivers has %d matrix entries, the catalog %d driver images", len(matrix), n)
 	}
-	ports := exposed(device)
+
 	sim, _ := c.Printer("sim")
 	want := []int{sim.Port}
 	for _, s := range c.Scanners {
@@ -287,17 +345,23 @@ func TestCatalogFamiliesMatchImages(t *testing.T) {
 		}
 	}
 	for _, p := range want {
-		if p == 0 || !slices.Contains(ports, strconv.Itoa(p)) {
+		if p == 0 || !exposes(ports, p) {
 			t.Errorf("device target EXPOSE %v lacks catalog port %d", ports, p)
 		}
 	}
 }
 
+// imageMatrix is every entry of the build and build-drivers matrices.
+func imageMatrix(ci map[string]any) []any {
+	return append(list(get(ci, "jobs", "build", "strategy", "matrix", "include")),
+		list(get(ci, "jobs", "build-drivers", "strategy", "matrix", "include"))...)
+}
+
 func TestCITargets(t *testing.T) {
 	ci := loadCI(t)
-	matrix := list(get(ci, "jobs", "build", "strategy", "matrix", "include"))
+	matrix := imageMatrix(ci)
 	if len(matrix) == 0 {
-		t.Fatal("build job has no matrix")
+		t.Fatal("build jobs have no matrix")
 	}
 	for _, e := range matrix {
 		file := str(get(e, "file"))
@@ -305,7 +369,7 @@ func TestCITargets(t *testing.T) {
 			t.Errorf("build matrix entry %v: %s ends with a sources stage, so it needs an explicit non-sources target", e, file)
 		}
 	}
-	for _, job := range []string{"integration", "docker-backend", "indexes"} {
+	for _, job := range []string{"integration", "static", "indexes"} {
 		n := 0
 		for _, step := range list(get(ci, "jobs", job, "steps")) {
 			file := str(get(step, "with", "file"))
@@ -325,18 +389,11 @@ func TestCITargets(t *testing.T) {
 
 func TestCIMetaTags(t *testing.T) {
 	tags := str(get(loadCI(t), "jobs", "build", "with", "meta-tags"))
-	// ImageTag maps a release to its bare semver ({{version}}) and anything else to the branch tag main.
 	// type=sha,format=long gives sha-<commit>, which the sources job reads back as PUSHED_IMAGE.
 	for _, want := range []string{"type=ref,event=branch", "type=semver,pattern={{version}}", "type=sha,format=long"} {
 		if !strings.Contains(tags, want) {
 			t.Errorf("build meta-tags lack %s", want)
 		}
-	}
-	if got := k8s.ImageTag("v1.2.3"); got != "1.2.3" {
-		t.Errorf("ImageTag(v1.2.3) = %s, metadata-action {{version}} gives 1.2.3", got)
-	}
-	if got := k8s.ImageTag("main"); got != "main" {
-		t.Errorf("ImageTag(main) = %s, the branch tag is main", got)
 	}
 }
 
@@ -355,17 +412,6 @@ func TestSourcesJobsKeepLatest(t *testing.T) {
 	if n == 0 {
 		t.Error("no CI job builds target sources")
 	}
-}
-
-func TestCIKubeconformGoldens(t *testing.T) {
-	for _, step := range list(get(loadCI(t), "jobs", "go", "steps")) {
-		run := str(get(step, "run"))
-		if strings.Contains(run, "kubeconform") && strings.Contains(run, "internal/backend/k8s/testdata/*.golden.yaml") &&
-			strings.Contains(run, "deploy/examples/*.yaml") {
-			return
-		}
-	}
-	t.Error("the go job does not run kubeconform on internal/backend/k8s/testdata/*.golden.yaml and deploy/examples/*.yaml")
 }
 
 // expr strips the ${{ }} wrapper of a GitHub Actions expression.
@@ -415,18 +461,46 @@ func TestSourcesRunForEveryPush(t *testing.T) {
 		"VERSION=${{ needs.version.outputs.version }}",
 		"SOURCES_LISTS=pushed",
 		"PUSHED_IMAGE=" + str(get(ci, "jobs", "sources", "with", "meta-images")) + ":sha-${{ github.sha }}",
+		"PUSHED_DIR=${{ matrix.pushed-dir }}",
 	} {
 		if !slices.Contains(args, want) {
 			t.Errorf("sources build-args %q lack %s", args, want)
 		}
 	}
-	if got, want := str(get(ci, "jobs", "sources", "with", "meta-images")), str(get(ci, "jobs", "build", "with", "meta-images")); got != want {
-		t.Errorf("sources meta-images %q, build meta-images %q", got, want)
+	for _, job := range []string{"build", "build-drivers"} {
+		if got, want := str(get(ci, "jobs", "sources", "with", "meta-images")), str(get(ci, "jobs", job, "with", "meta-images")); got != want {
+			t.Errorf("sources meta-images %q, %s meta-images %q", got, job, want)
+		}
+		if slices.ContainsFunc(lines(str(get(ci, "jobs", job, "with", "build-args"))), func(l string) bool {
+			return strings.HasPrefix(l, "SOURCES_LISTS=") || strings.HasPrefix(l, "PUSHED_IMAGE=")
+		}) {
+			t.Errorf("%s job passes SOURCES_LISTS or PUSHED_IMAGE; the image builds use the local defaults", job)
+		}
 	}
-	if slices.ContainsFunc(lines(str(get(ci, "jobs", "build", "with", "build-args"))), func(l string) bool {
-		return strings.HasPrefix(l, "SOURCES_LISTS=") || strings.HasPrefix(l, "PUSHED_IMAGE=")
-	}) {
-		t.Error("build job passes SOURCES_LISTS or PUSHED_IMAGE; the image builds use the local defaults")
+	// Each sources leg reads its package lists from the image of its own build leg: the device
+	// image's from /usr/share/pagewire, a bundle's from /usr/share/pagewire/driver-<family>.
+	var built []string
+	for _, e := range imageMatrix(ci) {
+		if hasSourcesStage(t, str(get(e, "file"))) {
+			built = append(built, str(get(e, "image")))
+		}
+	}
+	var legs []string
+	for _, e := range list(get(ci, "jobs", "sources", "strategy", "matrix", "include")) {
+		image, dir := str(get(e, "image")), str(get(e, "pushed-dir"))
+		legs = append(legs, image)
+		want := "/usr/share/pagewire"
+		if family, ok := strings.CutPrefix(image, "pagewire-driver-"); ok {
+			want += "/driver-" + family
+		}
+		if dir != want || str(get(e, "file")) != deviceFile {
+			t.Errorf("sources leg %s: file %q pushed-dir %q, want %s and %s", image, str(get(e, "file")), dir, deviceFile, want)
+		}
+	}
+	slices.Sort(built)
+	slices.Sort(legs)
+	if !slices.Equal(built, legs) {
+		t.Errorf("sources legs %v, images built from a Dockerfile with a sources stage %v", legs, built)
 	}
 }
 
@@ -479,7 +553,7 @@ func TestUpstreamPinsAreCommits(t *testing.T) {
 			managers = append(managers, regexp.MustCompile(s))
 		}
 	}
-	for _, file := range []string{"images/device/Dockerfile", "images/driver/Dockerfile"} {
+	for _, file := range []string{deviceFile} {
 		text := read(t, file)
 		pins := renovateArgRe.FindAllStringSubmatch(text, -1)
 		if len(pins) == 0 {
@@ -511,49 +585,67 @@ func TestUpstreamPinsAreCommits(t *testing.T) {
 
 // Every apt-get update in a stage a shipped image is built from records the time before and
 // after it, and lists-local copies those times beside each package list, so sources-fetch can
-// fetch a version the live archive has since superseded from the snapshot of that time.
+// fetch a version the live archive has since superseded from the snapshot of that time. Those
+// stages install from the live archive: snapshots are only for apt-source-fetch.sh.
 func TestAptSnapshotsRecorded(t *testing.T) {
-	const rec = "date -u +%Y%m%dT%H%M%SZ >> /usr/share/pagewire/apt-snapshots.txt"
+	rec := regexp.MustCompile(`date -u \+%Y%m%dT%H%M%SZ >> /usr/share/pagewire/(driver-[a-z]+/)?apt-snapshots\.txt`)
 	aptChange := regexp.MustCompile(`apt-get (update|install|upgrade)\b`)
-	listCopy := regexp.MustCompile(`^COPY --from=(\S+) /usr/share/pagewire/(source-packages|apt-snapshots)\.txt /lists/`)
-	for _, file := range []string{"images/device/Dockerfile", "images/driver/Dockerfile"} {
-		stages := parseDockerfile(t, file)
-		local := findStage(stages, "lists-local")
-		if local == nil {
-			t.Fatalf("%s: no lists-local stage", file)
+	listCopy := regexp.MustCompile(`^COPY --from=(\S+) /usr/share/pagewire/(?:driver-[a-z]+/)?(source-packages|apt-snapshots)\.txt /lists/`)
+	file := deviceFile
+	stages := parseDockerfile(t, file)
+	local := findStage(stages, "lists-local")
+	if local == nil {
+		t.Fatalf("%s: no lists-local stage", file)
+	}
+	copies := map[string]map[string]bool{}
+	for _, l := range local.lines {
+		if m := listCopy.FindStringSubmatch(l); m != nil {
+			if copies[m[1]] == nil {
+				copies[m[1]] = map[string]bool{}
+			}
+			copies[m[1]][m[2]] = true
 		}
-		copies := map[string]map[string]bool{}
-		for _, l := range local.lines {
-			if m := listCopy.FindStringSubmatch(l); m != nil {
-				if copies[m[1]] == nil {
-					copies[m[1]] = map[string]bool{}
-				}
-				copies[m[1]][m[2]] = true
+	}
+	if len(copies) == 0 {
+		t.Errorf("%s: lists-local copies no package lists", file)
+	}
+	shipped := map[string]bool{}
+	for name, kinds := range copies {
+		if !kinds["source-packages"] || !kinds["apt-snapshots"] {
+			t.Errorf("%s: lists-local copies %v from %s, want both source-packages.txt and apt-snapshots.txt", file, kinds, name)
+		}
+		for s := findStage(stages, name); s != nil && !shipped[s.name]; s = findStage(stages, s.image) {
+			shipped[s.name] = true
+		}
+	}
+	for name := range shipped {
+		for _, l := range findStage(stages, name).lines {
+			first := aptChange.FindStringIndex(l)
+			if first == nil {
+				continue
+			}
+			if strings.Contains(l, "--snapshot") {
+				t.Errorf("%s: stage %s: install from the live archive; snapshots are only for apt-source-fetch.sh: %s", file, name, strings.Join(strings.Fields(l), " "))
+			}
+			all := rec.FindAllStringIndex(l, -1)
+			if len(all) < 2 || all[0][0] > first[0] || all[len(all)-1][0] < strings.LastIndex(l, "apt-get") {
+				t.Errorf("%s: stage %s runs apt-get without recording the time before and after it: %s", file, name, strings.Join(strings.Fields(l), " "))
 			}
 		}
-		if len(copies) == 0 {
-			t.Errorf("%s: lists-local copies no package lists", file)
-		}
-		shipped := map[string]bool{}
-		for name, kinds := range copies {
-			if !kinds["source-packages"] || !kinds["apt-snapshots"] {
-				t.Errorf("%s: lists-local copies %v from %s, want both source-packages.txt and apt-snapshots.txt", file, kinds, name)
-			}
-			for s := findStage(stages, name); s != nil && !shipped[s.name]; s = findStage(stages, s.image) {
-				shipped[s.name] = true
-			}
-		}
-		for name := range shipped {
-			for _, l := range findStage(stages, name).lines {
-				first := aptChange.FindStringIndex(l)
-				if first == nil {
-					continue
-				}
-				i, j := strings.Index(l, rec), strings.LastIndex(l, rec)
-				if i < 0 || i == j || i > first[0] || j < strings.LastIndex(l, "apt-get") {
-					t.Errorf("%s: stage %s runs apt-get without recording the time before and after it: %s", file, name, strings.Join(strings.Fields(l), " "))
-				}
-			}
+	}
+
+	// A change to base's COPY or ENV inputs must rerun base's apt run with the families'.
+	base := findStage(stages, "base")
+	if base == nil {
+		t.Fatalf("%s: no stage base", file)
+	}
+	apt := slices.IndexFunc(base.lines, func(l string) bool { return strings.Contains(l, "apt-get update") })
+	if apt < 0 {
+		t.Fatalf("%s stage base: no apt-get update", file)
+	}
+	for _, l := range base.lines[apt+1:] {
+		if f := strings.Fields(l); len(f) > 0 && (f[0] == "COPY" || f[0] == "ENV") {
+			t.Errorf("%s stage base: %q after the apt run. base: put COPY and ENV before the apt run, so a change to them reruns base's apt with the families' (CONTRIBUTING, Driver bundles and the cached base)", file, strings.TrimSpace(l))
 		}
 	}
 }
@@ -561,20 +653,21 @@ func TestAptSnapshotsRecorded(t *testing.T) {
 // The sources stage reads its package lists either from the local final stages (the default)
 // or, in CI, from the amd64 and arm64 images pushed for this commit.
 func TestSourcesListSwitch(t *testing.T) {
-	for _, file := range []string{"images/device/Dockerfile", "images/driver/Dockerfile"} {
+	for _, file := range []string{deviceFile} {
 		text := strings.ReplaceAll(read(t, file), "\\\n", " ")
 		for _, want := range []string{
 			`(?m)^ARG SOURCES_LISTS=local\s*$`,
 			`(?m)^ARG PUSHED_IMAGE=scratch\s*$`,
+			`(?m)^ARG PUSHED_DIR=/usr/share/pagewire\s*$`,
 			`(?m)^FROM --platform=linux/amd64 \$\{PUSHED_IMAGE\} AS pushed-amd64\s*$`,
 			`(?m)^FROM --platform=linux/arm64 \$\{PUSHED_IMAGE\} AS pushed-arm64\s*$`,
 			`(?m)^FROM lists-\$\{SOURCES_LISTS\} AS lists\s*$`,
-			`(?m)^COPY --from=pushed-amd64 /usr/share/pagewire/source-packages.txt /lists/`,
-			`(?m)^COPY --from=pushed-arm64 /usr/share/pagewire/source-packages.txt /lists/`,
+			`(?m)^COPY --from=pushed-amd64 \$\{PUSHED_DIR\}/source-packages.txt /lists/`,
+			`(?m)^COPY --from=pushed-arm64 \$\{PUSHED_DIR\}/source-packages.txt /lists/`,
 			`(?m)^COPY --from=lists /lists/ /sources/lists/\s*$`,
 			`sort -u /sources/lists/\*`,
-			`(?m)^COPY --from=pushed-amd64 /usr/share/pagewire/apt-snapshots.txt /lists/snapshots/`,
-			`(?m)^COPY --from=pushed-arm64 /usr/share/pagewire/apt-snapshots.txt /lists/snapshots/`,
+			`(?m)^COPY --from=pushed-amd64 \$\{PUSHED_DIR\}/apt-snapshots.txt /lists/snapshots/`,
+			`(?m)^COPY --from=pushed-arm64 \$\{PUSHED_DIR\}/apt-snapshots.txt /lists/snapshots/`,
 			`sh /usr/local/bin/apt-source-fetch.sh /sources/source-packages.txt /sources/lists/snapshots/\*`,
 			`(?m)^COPY .*\b` + regexp.QuoteMeta(file) + `\b.* /sources/build/`,
 		} {
@@ -587,6 +680,10 @@ func TestSourcesListSwitch(t *testing.T) {
 			if s := findStage(stages, name); s == nil || s.image != "scratch" {
 				t.Errorf("%s: stage %s missing or not FROM scratch", file, name)
 			}
+		}
+		// A global ARG is visible in a stage only after the stage declares it.
+		if s := findStage(stages, "lists-pushed"); s != nil && !slices.ContainsFunc(s.lines, func(l string) bool { return strings.TrimSpace(l) == "ARG PUSHED_DIR" }) {
+			t.Errorf("%s: stage lists-pushed does not declare ARG PUSHED_DIR", file)
 		}
 	}
 }
@@ -611,8 +708,7 @@ func TestAptSourceFetchShared(t *testing.T) {
 		}
 	}
 	for file, names := range map[string][]string{
-		"images/device/Dockerfile": {"sane-desc", "sources-fetch"},
-		"images/driver/Dockerfile": {"sources-fetch"},
+		deviceFile: {"sane-desc", "sources-fetch"},
 	} {
 		stages := parseDockerfile(t, file)
 		for _, s := range stages {
@@ -642,8 +738,10 @@ func TestAptSourceFetchShared(t *testing.T) {
 	}
 }
 
-// Each device and driver image says where its corresponding source is: a SOURCES file and a
-// label naming <image>:<version without v>-sources, the tag the sources job publishes.
+// Each device image and driver bundle says where its corresponding source is: a SOURCES file
+// and a label naming <image>:<version without v>-sources, the tag the sources job publishes.
+// A bundle (FROM scratch) carries the label; its <family>-full stage writes the files into
+// /usr/share/pagewire/driver-<family>/, the directory the bundle ships.
 func TestSourcesReference(t *testing.T) {
 	ci := loadCI(t)
 	prefix, ok := strings.CutSuffix(str(get(ci, "jobs", "build", "with", "meta-images")), "${{ matrix.image }}")
@@ -652,32 +750,36 @@ func TestSourcesReference(t *testing.T) {
 	}
 	ref := prefix + "${IMAGE}:${VERSION#v}-sources"
 	n := 0
-	for _, e := range list(get(ci, "jobs", "build", "strategy", "matrix", "include")) {
+	for _, e := range imageMatrix(ci) {
 		file, target, image := str(get(e, "file")), str(get(e, "target")), str(get(e, "image"))
 		if !hasSourcesStage(t, file) {
 			continue
 		}
 		n++
-		s := findStage(parseDockerfile(t, file), target)
-		if s == nil {
-			t.Errorf("%s: no stage %s", file, target)
-			continue
-		}
-		for _, want := range []string{
-			"ARG VERSION",
-			"ARG IMAGE=" + image,
-			"ARG SOURCES_REF=" + ref,
-			"COPY NOTICE THIRD_PARTY_NOTICES.md /usr/share/pagewire/",
-			`LABEL io.github.thephaseless.pagewire.sources="${SOURCES_REF}"`,
-		} {
-			if !slices.ContainsFunc(s.lines, func(l string) bool { return strings.TrimSpace(l) == want }) {
-				t.Errorf("%s stage %s: no line %q", file, target, want)
+		stages := parseDockerfile(t, file)
+		args := []string{"ARG VERSION", "ARG IMAGE=" + image, "ARG SOURCES_REF=" + ref}
+		has := func(name string, want ...string) *stage {
+			s := findStage(stages, name)
+			if s == nil {
+				t.Errorf("%s: no stage %s", file, name)
+				return nil
 			}
+			for _, w := range want {
+				if !slices.ContainsFunc(s.lines, func(l string) bool { return strings.TrimSpace(l) == w }) {
+					t.Errorf("%s stage %s: no line %q", file, name, w)
+				}
+			}
+			return s
 		}
-		if !slices.ContainsFunc(s.lines, func(l string) bool {
-			return strings.HasPrefix(l, "RUN ") && strings.Contains(l, `"${SOURCES_REF}" > /usr/share/pagewire/SOURCES`)
+		has(target, append(args, `LABEL io.github.thephaseless.pagewire.sources="${SOURCES_REF}"`)...)
+		files, dir := target, "/usr/share/pagewire/"
+		if family, ok := strings.CutPrefix(target, "driver-"); ok {
+			files, dir = family+"-full", dir+target+"/"
+		}
+		if s := has(files, append(args, "COPY NOTICE THIRD_PARTY_NOTICES.md "+dir)...); s != nil && !slices.ContainsFunc(s.lines, func(l string) bool {
+			return strings.HasPrefix(l, "RUN ") && strings.Contains(l, `"${SOURCES_REF}" > `+dir+"SOURCES")
 		}) {
-			t.Errorf("%s stage %s: no RUN writing \"${SOURCES_REF}\" to /usr/share/pagewire/SOURCES", file, target)
+			t.Errorf("%s stage %s: no RUN writing \"${SOURCES_REF}\" to %sSOURCES", file, files, dir)
 		}
 	}
 	if n != 6 {
@@ -691,8 +793,16 @@ const renovateRef = "!startsWith(github.ref, 'refs/heads/renovate/')"
 // Runs on renovate/** build and test everything but push no images and no sources.
 func TestRenovateRunsDoNotPush(t *testing.T) {
 	ci := loadCI(t)
-	if got, want := expr(str(get(ci, "jobs", "build", "with", "push"))), "github.event_name != 'pull_request' && "+renovateRef; got != want {
-		t.Errorf("build push = %q, want %q", got, want)
+	for _, job := range []string{"build-drivers", "build"} {
+		if got, want := expr(str(get(ci, "jobs", job, "with", "push"))), "github.event_name != 'pull_request' && "+renovateRef; got != want {
+			t.Errorf("%s push = %q, want %q", job, got, want)
+		}
+	}
+	// The device image pins the bundles this run pushed, and only a pushing run has any.
+	if !slices.ContainsFunc(list(get(ci, "jobs", "driver-lock", "steps")), func(s any) bool {
+		return expr(str(get(s, "env", "PUSH"))) == "github.event_name != 'pull_request' && "+renovateRef
+	}) {
+		t.Errorf("driver-lock has no step with env PUSH = the build push condition")
 	}
 	if got, want := expr(str(get(ci, "jobs", "sources", "if"))), "!cancelled() && github.event_name != 'pull_request' && "+renovateRef+" && needs.build.result != 'skipped'"; got != want {
 		t.Errorf("sources if = %q, want %q", got, want)
@@ -720,8 +830,8 @@ func stepsBuilding(steps []any, file, target string) int {
 func TestIndexJob(t *testing.T) {
 	ci := loadCI(t)
 	steps := list(get(ci, "jobs", "indexes", "steps"))
-	if stepsBuilding(steps, "images/driver/Dockerfile", "driver-index") != 1 || stepsBuilding(steps, "images/device/Dockerfile", "sane-index") != 1 {
-		t.Error("ci.yml indexes job does not build driver-index from images/driver/Dockerfile and sane-index from images/device/Dockerfile")
+	if stepsBuilding(steps, deviceFile, "driver-index") != 1 || stepsBuilding(steps, deviceFile, "sane-index") != 1 {
+		t.Errorf("ci.yml indexes job does not build driver-index and sane-index from %s", deviceFile)
 	}
 	// Drift from an Ubuntu package update blocks merges, never image publishing.
 	if !slices.Contains(list(get(ci, "jobs", "ci-ok", "needs")), any("indexes")) {
@@ -752,28 +862,28 @@ func TestIndexJob(t *testing.T) {
 		t.Error("indexes job has no cache-to")
 	}
 
-	for file, target := range map[string]string{"images/driver/Dockerfile": "driver-index", "images/device/Dockerfile": "sane-index"} {
-		stages := parseDockerfile(t, file)
+	stages := parseDockerfile(t, deviceFile)
+	for _, target := range []string{"driver-index", "sane-index"} {
 		if findStage(stages, target) == nil {
-			t.Errorf("%s: no stage %s", file, target)
-		}
-		if last := stages[len(stages)-1].name; last != "sources" {
-			t.Errorf("%s: last stage %q, want sources (the default target)", file, last)
+			t.Errorf("%s: no stage %s", deviceFile, target)
 		}
 	}
+	if last := stages[len(stages)-1].name; last != "sources" {
+		t.Errorf("%s: last stage %q, want sources (the default target)", deviceFile, last)
+	}
 
-	// Each driver image dumps its list with the container's PPD_DIRS, so the dump follows that ENV line.
-	driver := parseDockerfile(t, "images/driver/Dockerfile")
+	// Each <family>-full dumps its list with the app's PPD_DIRS, so the dump follows that ENV line.
 	targets := 0
-	for _, e := range list(get(ci, "jobs", "build", "strategy", "matrix", "include")) {
-		if str(get(e, "file")) != "images/driver/Dockerfile" {
+	for _, e := range list(get(ci, "jobs", "build-drivers", "strategy", "matrix", "include")) {
+		family, ok := strings.CutPrefix(str(get(e, "target")), "driver-")
+		if str(get(e, "file")) != deviceFile || !ok {
 			continue
 		}
 		targets++
-		target := str(get(e, "target"))
-		s := findStage(driver, target)
+		target := family + "-full"
+		s := findStage(stages, target)
 		if s == nil {
-			t.Errorf("images/driver/Dockerfile: no stage %s", target)
+			t.Errorf("%s: no stage %s", deviceFile, target)
 			continue
 		}
 		env := slices.IndexFunc(s.lines, func(l string) bool {
@@ -782,17 +892,17 @@ func TestIndexJob(t *testing.T) {
 		})
 		dump := slices.IndexFunc(s.lines, func(l string) bool {
 			l = strings.TrimSpace(l)
-			return strings.HasPrefix(l, "RUN ") && strings.Contains(l, "drivers > /usr/share/pagewire/drivers.txt")
+			return strings.HasPrefix(l, "RUN ") && strings.Contains(l, "drivers > /usr/share/pagewire/driver-"+family+"/drivers.txt")
 		})
 		switch {
 		case env < 0 || dump < 0:
-			t.Errorf("images/driver/Dockerfile stage %s: needs an ENV ... PPD_DIRS= line and a RUN dumping drivers to /usr/share/pagewire/drivers.txt", target)
+			t.Errorf("%s stage %s: needs an ENV ... PPD_DIRS= line and a RUN dumping drivers to /usr/share/pagewire/driver-%s/drivers.txt", deviceFile, target, family)
 		case dump < env:
-			t.Errorf("images/driver/Dockerfile stage %s: the drivers.txt dump runs before the ENV ... PPD_DIRS= line", target)
+			t.Errorf("%s stage %s: the drivers.txt dump runs before the ENV ... PPD_DIRS= line", deviceFile, target)
 		}
 	}
 	if targets != 5 {
-		t.Errorf("%d driver build matrix entries, want 5", targets)
+		t.Errorf("%d build-drivers matrix entries, want 5", targets)
 	}
 
 	var wf map[string]any
@@ -867,40 +977,6 @@ func TestIndexJob(t *testing.T) {
 	}
 }
 
-func TestDeploymentContainerName(t *testing.T) {
-	var d map[string]any
-	if err := yaml.Unmarshal([]byte(read(t, "deploy/base/deployment.yaml")), &d); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.ContainsFunc(list(get(d, "spec", "template", "spec", "containers")), func(c any) bool {
-		return str(get(c, "name")) == k8s.SelfContainer
-	}) {
-		t.Errorf("deploy/base/deployment.yaml has no container named %q (k8s.SelfContainer)", k8s.SelfContainer)
-	}
-}
-
-// The device containers run the image of the container named docker.DefaultContainer,
-// and the stack's Compose project must not be the demo's or the integration test's.
-func TestComposeDockerContainerName(t *testing.T) {
-	var c, it map[string]any
-	if err := yaml.Unmarshal([]byte(read(t, "compose.docker.yaml")), &c); err != nil {
-		t.Fatal(err)
-	}
-	if err := yaml.Unmarshal([]byte(read(t, "compose.test.yaml")), &it); err != nil {
-		t.Fatal(err)
-	}
-	if got := str(get(c, "services", "pagewire", "container_name")); got != docker.DefaultContainer {
-		t.Errorf("compose.docker.yaml container_name = %q, want %q (docker.DefaultContainer)", got, docker.DefaultContainer)
-	}
-	if !slices.ContainsFunc(list(get(c, "services", "pagewire", "command")), func(a any) bool { return str(a) == "--backend=docker" }) {
-		t.Error("compose.docker.yaml command lacks --backend=docker")
-	}
-	// compose.yaml has no name, so its project is the checkout directory, usually pagewire.
-	if name := str(get(c, "name")); name == "" || name == "pagewire" || name == str(get(it, "name")) {
-		t.Errorf("compose.docker.yaml name = %q; want a project apart from compose.test.yaml (%q) and the demo stack (pagewire)", name, str(get(it, "name")))
-	}
-}
-
 func TestE2EScript(t *testing.T) {
 	var pkg struct {
 		Scripts map[string]string `json:"scripts"`
@@ -927,16 +1003,24 @@ func TestConsoleAllowlistEmpty(t *testing.T) {
 	}
 }
 
-// The fork gate (AGENTS.md, "Fork gate") is applied and tested in pappl-base, and every
-// driver image checks that its application resolves the gated calls to it.
+// The fork gate (AGENTS.md, "Fork gate") is applied and tested in pappl-base, every
+// <family>-full checks that its application resolves the gated calls to it, and farm-check
+// checks it again on each application as the device image's farm resolves it.
 func TestForkGate(t *testing.T) {
-	driver := parseDockerfile(t, "images/driver/Dockerfile")
-	has := func(s *stage, sub string) bool {
-		return slices.ContainsFunc(s.lines, func(l string) bool { return strings.Contains(l, sub) })
+	stages := parseDockerfile(t, deviceFile)
+	has := func(s *stage, sub ...string) bool {
+		return slices.ContainsFunc(s.lines, func(l string) bool {
+			for _, w := range sub {
+				if !strings.Contains(l, w) {
+					return false
+				}
+			}
+			return true
+		})
 	}
-	base := findStage(driver, "pappl-base")
+	base := findStage(stages, "pappl-base")
 	if base == nil {
-		t.Fatal("images/driver/Dockerfile: no stage pappl-base")
+		t.Fatalf("%s: no stage pappl-base", deviceFile)
 	}
 	for _, want := range []string{
 		"patch -p1 < /src/pappl-retrofit-fork-gate.patch",
@@ -945,17 +1029,24 @@ func TestForkGate(t *testing.T) {
 		"/src/check-fork-gate.sh",
 	} {
 		if !has(base, want) {
-			t.Errorf("images/driver/Dockerfile stage pappl-base: no line with %q", want)
+			t.Errorf("%s stage pappl-base: no line with %q", deviceFile, want)
 		}
 	}
-	for _, target := range []string{"ps", "hplip", "gutenprint", "ghostscript", "legacy"} {
-		s := findStage(driver, target)
+	check := findStage(stages, "farm-check")
+	if check == nil {
+		t.Fatalf("%s: no stage farm-check", deviceFile)
+	}
+	for family, app := range families(t) {
+		s := findStage(stages, family+"-full")
 		if s == nil {
-			t.Errorf("images/driver/Dockerfile: no stage %s", target)
+			t.Errorf("%s: no stage %s-full", deviceFile, family)
 			continue
 		}
-		if !has(s, `check-fork-gate.sh "/usr/local/bin/${APP}"`) {
-			t.Errorf("images/driver/Dockerfile stage %s: does not run check-fork-gate.sh on its application", target)
+		if !has(s, "ARG APP="+app) || !has(s, `check-fork-gate.sh "/usr/local/bin/${APP}"`) {
+			t.Errorf("%s stage %s-full: does not run check-fork-gate.sh on /usr/local/bin/%s", deviceFile, family, app)
+		}
+		if !has(check, "check-fork-gate.sh", app) {
+			t.Errorf("%s stage farm-check: does not run check-fork-gate.sh on %s", deviceFile, app)
 		}
 	}
 }
@@ -963,9 +1054,9 @@ func TestForkGate(t *testing.T) {
 // The filter chain patch (AGENTS.md, "Filter chain") is applied in pappl-base and its
 // self-test runs there against the patched library and against cfFilterChain() itself.
 func TestFilterChainPatch(t *testing.T) {
-	base := findStage(parseDockerfile(t, "images/driver/Dockerfile"), "pappl-base")
+	base := findStage(parseDockerfile(t, deviceFile), "pappl-base")
 	if base == nil {
-		t.Fatal("images/driver/Dockerfile: no stage pappl-base")
+		t.Fatalf("%s: no stage pappl-base", deviceFile)
 	}
 	for _, want := range []string{
 		"patch -p1 < /src/pappl-retrofit-filter-reap.patch",
@@ -973,7 +1064,288 @@ func TestFilterChainPatch(t *testing.T) {
 		"-DRUN_CHAIN=cfFilterChain",  // the unpatched one
 	} {
 		if !slices.ContainsFunc(base.lines, func(l string) bool { return strings.Contains(l, want) }) {
-			t.Errorf("images/driver/Dockerfile stage pappl-base: no line with %q", want)
+			t.Errorf("%s stage pappl-base: no line with %q", deviceFile, want)
 		}
+	}
+}
+
+// The device image starts s6 through its init as uid 65532, ships only after farm-check passed,
+// and every bundle records the exact base versions it was built against, which farm-check
+// compares with the device image's base.
+func TestDeviceStage(t *testing.T) {
+	stages := parseDockerfile(t, deviceFile)
+	trimmed := func(s *stage) []string {
+		var out []string
+		for _, l := range s.lines {
+			out = append(out, strings.TrimSpace(l))
+		}
+		return out
+	}
+	contains := func(name, sub string) bool {
+		s := findStage(stages, name)
+		return s != nil && slices.ContainsFunc(s.lines, func(l string) bool {
+			return !strings.HasPrefix(strings.TrimSpace(l), "#") && strings.Contains(l, sub)
+		})
+	}
+	device := findStage(stages, "device")
+	if device == nil {
+		t.Fatalf("%s: no stage device", deviceFile)
+	}
+	for _, want := range []string{
+		`ENTRYPOINT ["/usr/local/lib/pagewire/init"]`,
+		"USER ${NONROOT_UID}:${NONROOT_UID}",
+		`LABEL io.github.thephaseless.pagewire.sources="${SOURCES_REF}"`,
+		"COPY --from=farm-check /ok /usr/share/pagewire/farm-checked",
+	} {
+		if !slices.Contains(trimmed(device), want) {
+			t.Errorf("%s stage device: no line %q", deviceFile, want)
+		}
+	}
+	if device.image != "device-nofarm" {
+		t.Errorf("%s stage device is FROM %s, want device-nofarm", deviceFile, device.image)
+	}
+	for family := range families(t) {
+		if !contains(family+"-full", "> /usr/share/pagewire/driver-"+family+"/base-pins.txt") {
+			t.Errorf("%s stage %s-full: does not write /usr/share/pagewire/driver-%s/base-pins.txt", deviceFile, family, family)
+		}
+	}
+	if !contains("farm-check", "base-pins.txt") {
+		t.Errorf("%s stage farm-check: does not compare the bundles' base-pins.txt with the image", deviceFile)
+	}
+	if !contains("device-nofarm", "/etc/pagewire/s6/tpl/*") || !contains("device-nofarm", "^IFS= read -r") {
+		t.Errorf("%s stage device-nofarm: no RUN that runs each template's IFS= read -r lines from /etc/pagewire/s6/tpl/* on env files in Go's format", deviceFile)
+	}
+}
+
+// The device image's go stage builds the same binary as the panel's, without the UI.
+func TestDeviceGoStageMatchesPanel(t *testing.T) {
+	// body drops the comment and blank lines before the next FROM, which belong to that stage.
+	body := func(file string) []string {
+		s := findStage(parseDockerfile(t, file), "go")
+		if s == nil {
+			t.Fatalf("%s: no stage go", file)
+		}
+		out := append([]string{"FROM " + s.image}, s.lines...)
+		for len(out) > 0 {
+			if l := strings.TrimSpace(out[len(out)-1]); l != "" && !strings.HasPrefix(l, "#") {
+				break
+			}
+			out = out[:len(out)-1]
+		}
+		return out
+	}
+	panel, dev := body("Dockerfile"), body(deviceFile)
+	i := slices.Index(panel, "COPY --from=ui /src/ui/dist ./ui/dist")
+	if i < 0 {
+		t.Fatal("Dockerfile stage go: no COPY --from=ui /src/ui/dist ./ui/dist")
+	}
+	want := slices.Concat(panel[:i], []string{
+		"# The agent serves no UI; .dockerignore drops ui/dist, and ui/embed.go needs the directory to compile.",
+		"RUN mkdir -p ui/dist && touch ui/dist/.keep",
+	}, panel[i+1:])
+	if !slices.Equal(dev, want) {
+		t.Errorf("%s stage go differs from the panel's:\n got %q\nwant %q", deviceFile, dev, want)
+	}
+}
+
+// The s6 run scripts the device image ships (C3): event waits only, and a template reads
+// each value with one whole IFS= read -r line from its env/ file, which Go writes with a
+// trailing newline (internal/s6 WriteService).
+func TestS6Templates(t *testing.T) {
+	const dir = "images/device/s6"
+	for _, kind := range []string{services.KindIPPUSB, services.KindPrinterApp, services.KindAirSane, services.KindSimPrinter} {
+		read(t, dir+"/tpl/"+kind)
+	}
+	for _, name := range []string{"dbus", "avahi", "agent"} {
+		read(t, dir+"/"+name+"/run")
+	}
+	read(t, dir+"/init")
+	banned := regexp.MustCompile(`\b(eval|sleep|while|until)\b|avahi-daemon -c`)
+	envRead := regexp.MustCompile(`^IFS= read -r ([A-Z_]+) < env/([A-Z_]+)$`)
+	err := fs.WalkDir(os.DirFS(root), dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		text := read(t, path)
+		if m := banned.FindString(text); m != "" {
+			t.Errorf("%s: contains %q; s6 scripts wait on events only", path, m)
+		}
+		l := strings.Split(text, "\n")
+		if len(l) < 2 || l[0] != "#!/bin/sh" || l[1] != "set -eu" {
+			t.Errorf("%s: does not start with #!/bin/sh and set -eu", path)
+		}
+		for _, line := range l {
+			if !strings.Contains(line, "env/") {
+				continue
+			}
+			if m := envRead.FindStringSubmatch(line); m == nil || m[1] != m[2] {
+				t.Errorf("%s: %q; read each value with one line IFS= read -r VAR < env/VAR", path, line)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The deploy/compose layouts (A12, A2): the panel without capabilities, engine
+// socket or published UI; the device as uid 65532 without capabilities, with USB
+// through the read-only node tree, the cgroup rule and the udev group.
+func TestComposeStatic(t *testing.T) {
+	files, err := fs.Glob(os.DirFS(root), "deploy/compose/*.yaml")
+	if err != nil || len(files) < 3 {
+		t.Fatalf("deploy/compose layouts %v, %v; want host, ports and macvlan", files, err)
+	}
+	strs := func(v any) []string {
+		var out []string
+		for _, e := range list(v) {
+			out = append(out, str(e))
+		}
+		return out
+	}
+	hardened := func(file, name string, svc any, user string) {
+		if got := str(get(svc, "user")); got != user {
+			t.Errorf("%s %s: user %q, want %q", file, name, got, user)
+		}
+		if b, _ := get(svc, "read_only").(bool); !b {
+			t.Errorf("%s %s: read_only is not true", file, name)
+		}
+		if got := strs(get(svc, "cap_drop")); !slices.Equal(got, []string{"ALL"}) {
+			t.Errorf("%s %s: cap_drop %v, want [ALL]", file, name, got)
+		}
+		if get(svc, "cap_add") != nil {
+			t.Errorf("%s %s: has cap_add", file, name)
+		}
+		if b, _ := get(svc, "privileged").(bool); b {
+			t.Errorf("%s %s: privileged", file, name)
+		}
+		if !slices.Contains(strs(get(svc, "security_opt")), "no-new-privileges:true") {
+			t.Errorf("%s %s: security_opt lacks no-new-privileges:true", file, name)
+		}
+	}
+	for _, file := range files {
+		var c map[string]any
+		if err := yaml.Unmarshal([]byte(read(t, file)), &c); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		panel, device := get(c, "services", "panel"), get(c, "services", "device")
+		if panel == nil || device == nil {
+			t.Errorf("%s: want services panel and device", file)
+			continue
+		}
+		hardened(file, "panel", panel, "65532:65532")
+		for _, v := range strs(get(panel, "volumes")) {
+			if strings.Contains(v, ".sock") {
+				t.Errorf("%s panel: mounts an engine socket: %s", file, v)
+			}
+		}
+		for _, p := range strs(get(panel, "ports")) {
+			if p != "127.0.0.1:8081:8081" {
+				t.Errorf("%s panel: publishes %s; only the agent endpoint 127.0.0.1:8081:8081 may be published", file, p)
+			}
+		}
+		hardened(file, "device", device, "65532:65532")
+		if g := strs(get(device, "group_add")); len(g) != 1 || !strings.HasPrefix(g[0], "${PAGEWIRE_USB_GID:?") {
+			t.Errorf("%s device: group_add %v, want the PAGEWIRE_USB_GID udev group", file, g)
+		}
+		usb := false
+		for _, v := range strs(get(device, "volumes")) {
+			if strings.HasPrefix(v, "/dev/") {
+				if v != "/dev/bus/usb:/dev/bus/usb:ro" {
+					t.Errorf("%s device: mounts %s; the only host path is /dev/bus/usb:/dev/bus/usb:ro", file, v)
+				}
+				usb = true
+			}
+		}
+		if !usb {
+			t.Errorf("%s device: does not mount /dev/bus/usb:/dev/bus/usb:ro", file)
+		}
+		if got := strs(get(device, "device_cgroup_rules")); !slices.Equal(got, []string{"c 189:* rw"}) {
+			t.Errorf("%s device: device_cgroup_rules %v, want [c 189:* rw]", file, got)
+		}
+		if get(device, "devices") != nil {
+			t.Errorf("%s device: has devices; USB goes through the cgroup rule", file)
+		}
+		if !slices.ContainsFunc(strs(get(device, "tmpfs")), func(m string) bool { return m == "/run" || strings.HasPrefix(m, "/run:") }) {
+			t.Errorf("%s device: /run is not a tmpfs", file)
+		}
+	}
+}
+
+// Scripts wait on events (C7): no sleep, and no while or until loop.
+func TestNoPollingScripts(t *testing.T) {
+	files := []string{"test/integration/static.sh", "test/k8s-hotplug/spike.sh"}
+	err := fs.WalkDir(os.DirFS(root), "images/device/s6", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sleep := regexp.MustCompile(`\bsleep\b`)
+	// A loop keyword where a command starts; "--until" or "wait until" in prose does not match.
+	loop := regexp.MustCompile(`(^|[;&|({]|\b(do|then|else))\s*(while|until)\s`)
+	for _, f := range files {
+		for i, line := range strings.Split(read(t, f), "\n") {
+			if sleep.MatchString(line) || loop.MatchString(line) {
+				t.Errorf("%s:%d: %q; scripts wait on an event with one deadline (timeout N), never in a loop or a sleep", f, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
+// Every kept poll is declared (C9): a ticker, Tick or Sleep in shipped Go code,
+// or anywhere in the integration test, carries a shortcut: comment on its line
+// or within the three lines above, and the UI uses no setInterval. Unit tests
+// are out of scope.
+func TestPollsDeclared(t *testing.T) {
+	timer := regexp.MustCompile(`\btime\.(NewTicker|Tick|Sleep)\(`)
+	var sites []string
+	check := func(p string) {
+		lines := strings.Split(read(t, p), "\n")
+		for i, line := range lines {
+			if !timer.MatchString(line) {
+				continue
+			}
+			sites = append(sites, p)
+			declared := false
+			for j := max(0, i-3); j <= i; j++ {
+				declared = declared || strings.Contains(lines[j], "shortcut:")
+			}
+			if !declared {
+				t.Errorf("%s:%d: %q has no shortcut: comment on its line or the three above; say why it polls and what would make it reactive, and list it in AGENTS.md", p, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+	for _, dir := range []string{"cmd", "internal", "tools", "test/integration"} {
+		err := fs.WalkDir(os.DirFS(root), dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") {
+				return err
+			}
+			if dir != "test/integration" && strings.HasSuffix(p, "_test.go") {
+				return nil
+			}
+			check(p)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("declared polls: %v", slices.Compact(sites))
+	err := fs.WalkDir(os.DirFS(root), "ui/src", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !slices.Contains([]string{".ts", ".tsx"}, path.Ext(p)) || strings.Contains(p, ".test.") {
+			return err
+		}
+		if strings.Contains(read(t, p), "setInterval(") {
+			t.Errorf("%s calls setInterval; wait on an event (C9)", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

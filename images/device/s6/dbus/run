@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# --print-address=3 writes the address once the bus listens: s6 readiness (notification-fd 3).
+mkdir -p /run/dbus
+exec dbus-daemon --config-file=/etc/pagewire/dbus.conf --nofork --nopidfile --print-address=3

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ThePhaseless/pagewire/internal/apitypes"
 	"github.com/ThePhaseless/pagewire/internal/config"
+	"github.com/ThePhaseless/pagewire/internal/device"
 	"github.com/ThePhaseless/pagewire/internal/scanning"
 )
 
@@ -64,6 +65,9 @@ func (s *server) postScan(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := scanning.Validate(set); err != nil {
 		scanError(w, err)
+		return
+	}
+	if s.refused(w, device.ActivityScan, set.Scanner) {
 		return
 	}
 	caps, err := s.d.Scans.Caps(r.Context(), set.Scanner)

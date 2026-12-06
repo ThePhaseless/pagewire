@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+IFS= read -r FAMILY < env/FAMILY
+IFS= read -r APP < env/APP
+IFS= read -r PORT < env/PORT
+mkdir -p "/run/state/apps/$APP/lib/ppd" "/tmp/state/apps/$APP/spool" /run/state/fontconfig
+exec s6-envdir "/usr/share/pagewire/driver-$FAMILY/env" "/usr/local/bin/$APP" -o "server-port=$PORT" -o log-file=- server

@@ -54,7 +54,7 @@ func dev(serial, deviceID string) device.USBDevice {
 func reconcile(t *testing.T, c *pappl.Client, w device.QueueSpec, d device.USBDevice) device.QueueResult {
 	t.Helper()
 	w.Device = d
-	rs := pappl.Reconcile(ctx(t), c, []device.QueueSpec{w})
+	rs := pappl.Reconcile(ctx(t), c, []device.QueueSpec{w}, nil)
 	if len(rs) != 1 || rs[0].ID != w.ID {
 		t.Fatalf("results = %+v, want one for %q", rs, w.ID)
 	}
@@ -672,7 +672,7 @@ func TestTwoQueuesKeptStaleDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	ws := twoWants()
-	rs := pappl.Reconcile(ctx(t), c, ws)
+	rs := pappl.Reconcile(ctx(t), c, ws, nil)
 	mustAllOK(t, rs, ws)
 	ps := byName(fake.Printers())
 	if len(ps) != 2 || ps["A"].DeviceURI != twoDevices()[0].URI || ps["B"].DeviceURI != twoDevices()[1].URI {
@@ -688,7 +688,7 @@ func TestTwoNewQueuesAskFindDevicesOnce(t *testing.T) {
 	fake, c := newSystem(t, papplfake.Options{Devices: twoDevices(), Drivers: hpDrivers})
 	ws := twoWants()
 	for range 4 {
-		mustAllOK(t, pappl.Reconcile(ctx(t), c, ws), ws)
+		mustAllOK(t, pappl.Reconcile(ctx(t), c, ws, nil), ws)
 	}
 	if n := fake.FindDevicesCalls(); n != 1 {
 		t.Errorf("Find-Devices calls = %d, want 1", n)
@@ -704,10 +704,10 @@ func TestSettledQueueBesideUnlistedOne(t *testing.T) {
 			fake, c := newSystem(t, papplfake.Options{Devices: hpDevices()[:1], Drivers: hpDrivers})
 			ws := twoWants()
 			ws[1].Device.Serial, ws[1].Device.DeviceID = "OFF1", offID
-			mustOK(t, pappl.Reconcile(ctx(t), c, ws[:1])[0])
+			mustOK(t, pappl.Reconcile(ctx(t), c, ws[:1], nil)[0])
 			before := onlyPrinter(t, fake)
 			for range 3 {
-				rs := pappl.Reconcile(ctx(t), c, ws)
+				rs := pappl.Reconcile(ctx(t), c, ws, nil)
 				if rs[0].State != device.QueueOK || rs[0].DeviceURI != before.DeviceURI || rs[0].ID != "a" {
 					t.Errorf("settled result = %+v", rs[0])
 				}
@@ -801,6 +801,28 @@ func TestNormalizedDefaultSentOnce(t *testing.T) {
 	}
 }
 
+// pappl-retrofit's first status callback on a new queue, which the first
+// Get-Printer-Attributes runs (the panel's endpoint watcher sends one), puts
+// the driver's defaults back without an event. Reconcile lets it run before
+// it sets the defaults, so they survive it.
+func TestFirstStatusQueryKeepsDefaults(t *testing.T) {
+	fake, c := newSystem(t, papplfake.Options{Devices: hpDevices(), Drivers: hpDrivers, StatusResets: true})
+	w := want("P")
+	w.Defaults.Media = "na_letter_8.5x11in"
+	mustOK(t, reconcile(t, c, w, dev("ABC123", hpID)))
+	ps, err := c.Printers(ctx(t))
+	if err != nil || len(ps) != 1 {
+		t.Fatalf("Printers() = %+v, %v", ps, err)
+	}
+	p, err := c.Printer(ctx(t), ps[0].URI) // the panel's first status query
+	if err != nil || p.Caps.MediaDefault != w.Defaults.Media {
+		t.Errorf("Printer() media-default %q, %v; want %s", p.Caps.MediaDefault, err, w.Defaults.Media)
+	}
+	if r := reconcile(t, c, w, dev("ABC123", hpID)); len(r.Refused) != 0 || fake.SetCalls() != 1 {
+		t.Errorf("second reconcile refused %+v, Set-Printer-Attributes calls %d; want none and 1", r.Refused, fake.SetCalls())
+	}
+}
+
 // A failed Find-Devices is not a "not listed" answer, so it does not back off.
 func TestFindDevicesErrorNoBackoff(t *testing.T) {
 	fake := papplfake.New(papplfake.Options{Devices: hpDevices(), Drivers: hpDrivers})
@@ -855,7 +877,7 @@ func TestConnectionRefusedUnreachable(t *testing.T) {
 	c := pappl.New("ipp://" + srv.Listener.Addr().String() + "/ipp/system")
 	srv.Close()
 	ws := twoWants()
-	rs := pappl.Reconcile(ctx(t), c, ws)
+	rs := pappl.Reconcile(ctx(t), c, ws, nil)
 	for i, r := range rs {
 		if r.ID != ws[i].ID || r.State != device.QueueError || !r.Unreachable || r.Message == "" {
 			t.Errorf("result %d = %+v, want an unreachable error", i, r)

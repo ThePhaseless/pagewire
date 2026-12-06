@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -71,26 +72,52 @@ type fakeAvahi struct {
 	onBrowse  func(path dbus.ObjectPath, typ string) []*dbus.Signal
 	browseErr map[string]error
 	resolve   map[string]resolved // by "type/name/proto"
+	// calls, when set, receives each called method name (dropped when full).
+	calls chan string
 
 	mu       sync.Mutex
 	n        int
 	resolves []string
 	freed    []dbus.ObjectPath
+	browseAt []time.Time // ServiceBrowserNew calls
+	state    int32       // GetState's answer
+	stateErr error       // GetState's error
 }
 
-func (f *fakeAvahi) CallWithContext(ctx context.Context, method string, _ dbus.Flags, args ...any) *dbus.Call {
+func (f *fakeAvahi) CallWithContext(ctx context.Context, method string, flags dbus.Flags, args ...any) *dbus.Call {
+	if f.calls != nil {
+		defer func() {
+			select {
+			case f.calls <- method:
+			default:
+			}
+		}()
+	}
 	switch method {
-	case serverIface + ".ServiceBrowserNew":
-		typ := args[2].(string)
-		if err := f.browseErr[typ]; err != nil {
-			return &dbus.Call{Err: err}
+	case serverIface + ".GetState":
+		if flags&dbus.FlagNoAutoStart == 0 {
+			return &dbus.Call{Err: errors.New("GetState without NoAutoStart would activate Avahi")}
 		}
 		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.stateErr != nil {
+			return &dbus.Call{Err: f.stateErr}
+		}
+		return &dbus.Call{Body: []any{f.state}}
+	case serverIface + ".ServiceBrowserNew":
+		typ := args[2].(string)
+		f.mu.Lock()
+		f.browseAt = append(f.browseAt, time.Now())
+		err, onBrowse := f.browseErr[typ], f.onBrowse
+		if err != nil {
+			f.mu.Unlock()
+			return &dbus.Call{Err: err}
+		}
 		f.n++
 		path := dbus.ObjectPath(fmt.Sprintf("/Client1/ServiceBrowser%d", f.n))
 		f.mu.Unlock()
-		if f.onBrowse != nil {
-			for _, s := range f.onBrowse(path, typ) {
+		if onBrowse != nil {
+			for _, s := range onBrowse(path, typ) {
 				f.signals <- s
 			}
 		}
@@ -407,57 +434,88 @@ func TestWatchLaterChanges(t *testing.T) {
 	}
 }
 
-// A resolve that fails (Avahi busy at start-up) is retried with backoff, with
-// no further signal.
-func TestWatchRetriesFailedResolve(t *testing.T) {
-	f := watchFake()
-	f.mu.Lock()
-	good := f.resolve["_ipp._tcp/Other printer/0"]
+// waitCalls waits until f has seen n more calls of method.
+func waitCalls(t *testing.T, f *fakeAvahi, method string, n int) {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for n > 0 {
+		select {
+		case m := <-f.calls:
+			if m == serverIface+"."+method {
+				n--
+			}
+		case <-deadline:
+			t.Fatalf("%d %s calls still missing", n, method)
+		}
+	}
+}
+
+func ownerSig(name, old, owner string) *dbus.Signal {
+	return &dbus.Signal{Sender: busService, Path: "/org/freedesktop/DBus", Name: nameOwnerChanged, Body: []any{name, old, owner}}
+}
+
+func stateSig(state int32) *dbus.Signal {
+	return &dbus.Signal{Sender: ":1.5", Path: "/", Name: stateChanged, Body: []any{state, ""}}
+}
+
+// failingFake is watchFake with "Other printer" failing to resolve until good is called.
+func failingFake() (f *fakeAvahi, good func()) {
+	f = watchFake()
+	f.calls = make(chan string, 1024)
+	ok := f.resolve["_ipp._tcp/Other printer/0"]
 	f.resolve["_ipp._tcp/Other printer/0"] = resolved{err: errors.New("busy")}
-	f.mu.Unlock()
+	return f, func() {
+		f.mu.Lock()
+		f.resolve["_ipp._tcp/Other printer/0"] = ok
+		f.mu.Unlock()
+	}
+}
+
+// A resolve that fails while Avahi runs is retried with backoff, with no further signal.
+func TestWatchRetriesFailedResolve(t *testing.T) {
+	f, good := failingFake()
 	b := newBrowser(f)
 	b.retry = 20 * time.Millisecond
 	updates, _ := startWatchWith(testCtx(t), b, []string{device.ServiceIPP}, time.Hour)
 	if got := names(nextUpdate(t, updates, time.Second)); len(got) != 0 {
 		t.Fatalf("initial update = %v, want none resolved", got)
 	}
-	waitFor := func(n int) {
-		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			f.mu.Lock()
-			c := 0
-			for _, r := range f.resolves {
-				if r == "_ipp._tcp/Other printer/0" {
-					c++
-				}
-			}
-			f.mu.Unlock()
-			if c >= n {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%d resolves of the failed instance, want %d", c, n)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	waitFor(3) // the initial one and two retries
-	f.mu.Lock()
-	f.resolve["_ipp._tcp/Other printer/0"] = good
-	f.mu.Unlock()
+	// Each publish resolves Other printer, then Neighbour: three of each are the initial one and two retries.
+	waitCalls(t, f, "ResolveService", 6)
+	good()
 	if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Other printer"}) {
 		t.Errorf("update after the retry = %v", got)
 	}
 }
 
+// A StateChanged to RUNNING resolves failed instances at once, not at the backoff.
+func TestWatchStateChangedRetriesFailedResolve(t *testing.T) {
+	f, good := failingFake()
+	b := newBrowser(f)
+	b.retry = time.Hour
+	updates, _ := startWatchWith(testCtx(t), b, []string{device.ServiceIPP}, time.Hour)
+	if got := names(nextUpdate(t, updates, time.Second)); len(got) != 0 {
+		t.Fatalf("initial update = %v, want none resolved", got)
+	}
+	good()
+	f.signals <- stateSig(stateRunning)
+	if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Other printer"}) {
+		t.Errorf("update after StateChanged = %v", got)
+	}
+}
+
 func TestWatchErrors(t *testing.T) {
 	const p = dbus.ObjectPath("/Client1/ServiceBrowser1")
-	for name, s := range map[string]*dbus.Signal{
-		"avahi owner changed": {Sender: busService, Name: nameOwnerChanged, Body: []any{avahiService, ":1.5", ""}},
-		"browser failure":     sig(p, "Failure", "Bad state"),
-		"connection closed":   nil,
+	for name, tc := range map[string]struct {
+		s    *dbus.Signal
+		want error
+	}{
+		"avahi owner changed": {ownerSig(avahiService, ":1.5", ""), errAvahiRestart},
+		"avahi registering":   {stateSig(1), errAvahiState},
+		"browser failure":     {sig(p, "Failure", "Bad state"), nil},
+		"connection closed":   {nil, errBusClosed},
 	} {
+		s := tc.s
 		t.Run(name, func(t *testing.T) {
 			f := watchFake()
 			updates, errc := startWatch(t, testCtx(t), f, []string{device.ServiceIPP}, time.Hour)
@@ -467,8 +525,9 @@ func TestWatchErrors(t *testing.T) {
 			} else {
 				f.signals <- s
 			}
-			if err := watchErr(t, errc); err == nil || errors.Is(err, context.Canceled) {
-				t.Errorf("err = %v, want a watch error", err)
+			err := watchErr(t, errc)
+			if err == nil || errors.Is(err, context.Canceled) || tc.want != nil && !errors.Is(err, tc.want) {
+				t.Errorf("err = %v, want a watch error (%v)", err, tc.want)
 			}
 			assertFreed(t, f, 1)
 		})
@@ -509,5 +568,231 @@ func TestWatchLocalAddressChange(t *testing.T) {
 	f.signals <- itemSig("/Client1/ServiceBrowser1", "ItemNew", 0, "New printer", device.ServiceIPP)
 	if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Neighbour", "New printer", "Other printer"}) {
 		t.Errorf("after address change = %v", got)
+	}
+}
+
+func startBrowse(ctx context.Context, b *browser, types []string) (<-chan []device.DNSSDService, <-chan error) {
+	updates := make(chan []device.DNSSDService, 64)
+	errc := make(chan error, 1)
+	go func() {
+		errc <- b.browse(ctx, types, func(s []device.DNSSDService) { updates <- s })
+	}()
+	return updates, errc
+}
+
+// browseFake is watchFake answering GetState and reporting calls; sessions never
+// retry on a timer, so only signals move them.
+func browseFake() (*fakeAvahi, *browser) {
+	f := watchFake()
+	f.calls = make(chan string, 1024)
+	f.state = stateRunning
+	b := newBrowser(f)
+	b.sessionRetry = time.Hour
+	return f, b
+}
+
+func (f *fakeAvahi) setState(state int32, err error) {
+	f.mu.Lock()
+	f.state, f.stateErr = state, err
+	f.mu.Unlock()
+}
+
+// Browse starts a session only once Avahi owns its name and reports RUNNING.
+func TestBrowseWaitsForRunning(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state int32
+		err   error
+		event *dbus.Signal
+	}{
+		"no owner":    {0, dbus.Error{Name: nameHasNoOwner}, ownerSig(avahiService, "", ":1.7")},
+		"registering": {1, nil, stateSig(stateRunning)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, b := browseFake()
+			f.setState(tc.state, tc.err)
+			updates, _ := startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+			waitCalls(t, f, "GetState", 1)
+			// Neither another name's owner change nor a browser signal checks again.
+			f.signals <- ownerSig("org.example.Other", "", ":1.9")
+			f.signals <- sig("/Client1/ServiceBrowser1", "AllForNow")
+			noUpdate(t, updates)
+			f.mu.Lock()
+			browsed := len(f.browseAt)
+			f.mu.Unlock()
+			if browsed != 0 {
+				t.Fatalf("%d browsers before Avahi runs", browsed)
+			}
+			f.setState(stateRunning, nil)
+			f.signals <- tc.event
+			if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Other printer"}) {
+				t.Errorf("update = %v", got)
+			}
+		})
+	}
+}
+
+// An Avahi restart or a state other than RUNNING ends the session with an empty
+// list; the next one starts at the event that says Avahi runs again, with no timer.
+func TestBrowseAvahiRestart(t *testing.T) {
+	for name, tc := range map[string]struct{ stop, start *dbus.Signal }{
+		"restart":     {ownerSig(avahiService, ":1.5", ""), ownerSig(avahiService, "", ":1.8")},
+		"state":       {stateSig(3), stateSig(stateRunning)},
+		"owner, then": {ownerSig(avahiService, ":1.5", ":1.8"), stateSig(stateRunning)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, b := browseFake()
+			updates, _ := startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+			if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Other printer"}) {
+				t.Fatalf("update = %v", got)
+			}
+			waitCalls(t, f, "GetState", 1)
+			f.setState(1, nil)
+			f.signals <- tc.stop
+			if got := nextUpdate(t, updates, time.Second); got == nil || len(got) != 0 {
+				t.Fatalf("update after the session ended = %#v, want empty", got)
+			}
+			waitCalls(t, f, "GetState", 1)
+			assertFreed(t, f, 1)
+			noUpdate(t, updates)
+			f.setState(stateRunning, nil)
+			f.signals <- tc.start
+			if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Other printer"}) {
+				t.Errorf("update after Avahi runs again = %v", got)
+			}
+		})
+	}
+}
+
+func TestBrowseBusClosed(t *testing.T) {
+	f, b := browseFake()
+	f.setState(0, dbus.Error{Name: nameHasNoOwner})
+	_, errc := startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+	waitCalls(t, f, "GetState", 1)
+	close(f.signals)
+	if err := watchErr(t, errc); !errors.Is(err, errBusClosed) {
+		t.Errorf("err = %v, want %v", err, errBusClosed)
+	}
+}
+
+func TestBrowseCtxEnd(t *testing.T) {
+	_, b := browseFake()
+	ctx, cancel := context.WithCancel(testCtx(t))
+	updates, errc := startBrowse(ctx, b, []string{device.ServiceIPP})
+	nextUpdate(t, updates, time.Second)
+	cancel()
+	if err := watchErr(t, errc); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+// failingBrowse makes every browser fail at once until the returned func is called.
+func failingBrowse(f *fakeAvahi) (heal func()) {
+	good := f.onBrowse
+	f.onBrowse = func(p dbus.ObjectPath, _ string) []*dbus.Signal {
+		return []*dbus.Signal{sig(p, "Failure", "Bad state")}
+	}
+	return func() {
+		f.mu.Lock()
+		f.onBrowse = good
+		f.mu.Unlock()
+	}
+}
+
+// A browser Failure while Avahi runs retries after sessionRetry, doubling while it keeps failing.
+func TestBrowseSessionRetryDoubles(t *testing.T) {
+	f, b := browseFake()
+	failingBrowse(f)
+	const base = 50 * time.Millisecond
+	b.sessionRetry = base
+	updates, _ := startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+	waitCalls(t, f, "ServiceBrowserNew", 4)
+	f.mu.Lock()
+	at := slices.Clone(f.browseAt)
+	f.mu.Unlock()
+	for i, want := 1, base; i < 4; i, want = i+1, 2*want {
+		if gap := at[i].Sub(at[i-1]); gap < want {
+			t.Errorf("retry %d after %v, want at least %v", i, gap, want)
+		}
+	}
+	if got := nextUpdate(t, updates, time.Second); got == nil || len(got) != 0 {
+		t.Errorf("update after a failed session = %#v, want empty", got)
+	}
+}
+
+// The retry wait ends at once on a StateChanged or an Avahi owner change.
+func TestBrowseSessionRetryCutShort(t *testing.T) {
+	for name, s := range map[string]*dbus.Signal{
+		"state": stateSig(stateRunning),
+		"owner": ownerSig(avahiService, ":1.5", ":1.8"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, b := browseFake() // sessionRetry: an hour
+			failingBrowse(f)
+			startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+			waitCalls(t, f, "ServiceBrowserNew", 1)
+			f.signals <- ownerSig("org.example.Other", "", ":1.9")
+			select {
+			case m := <-f.calls:
+				t.Fatalf("%s called before an Avahi event", m)
+			case <-time.After(2 * watchSettle):
+			}
+			f.signals <- s
+			waitCalls(t, f, "ServiceBrowserNew", 1)
+		})
+	}
+}
+
+// A session that delivered an update resets the retry to sessionRetry.
+func TestBrowseSessionRetryReset(t *testing.T) {
+	f, b := browseFake()
+	heal := failingBrowse(f)
+	const base = 100 * time.Millisecond
+	b.sessionRetry = base
+	updates, _ := startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+	waitCalls(t, f, "ServiceBrowserNew", 3) // waits base, then 2*base; next 4*base
+	heal()
+	for {
+		if got := nextUpdate(t, updates, 2*time.Second); len(got) > 0 {
+			break
+		}
+	}
+	f.mu.Lock()
+	p := dbus.ObjectPath(fmt.Sprintf("/Client1/ServiceBrowser%d", f.n))
+	f.mu.Unlock()
+	for len(f.calls) > 0 { // the healed session's calls, sent before its update
+		<-f.calls
+	}
+	failed := time.Now()
+	f.signals <- sig(p, "Failure", "Bad state")
+	waitCalls(t, f, "ServiceBrowserNew", 1)
+	f.mu.Lock()
+	gap := f.browseAt[len(f.browseAt)-1].Sub(failed)
+	f.mu.Unlock()
+	if gap < base || gap >= 6*base {
+		t.Errorf("retry after %v, want about %v (8*%v without the reset)", gap, base, base)
+	}
+}
+
+// A local address read error while Avahi runs is a session error: retried after sessionRetry.
+func TestBrowseAddrsError(t *testing.T) {
+	_, b := browseFake()
+	b.sessionRetry = 20 * time.Millisecond
+	var mu sync.Mutex
+	fail := true
+	b.addrs = func() (map[netip.Addr]bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if fail {
+			fail = false
+			return nil, errors.New("no addresses")
+		}
+		return map[netip.Addr]bool{netip.MustParseAddr("192.168.1.20"): true}, nil
+	}
+	updates, _ := startBrowse(testCtx(t), b, []string{device.ServiceIPP})
+	if got := nextUpdate(t, updates, time.Second); len(got) != 0 {
+		t.Fatalf("first update = %v, want empty", got)
+	}
+	if got := names(nextUpdate(t, updates, time.Second)); !reflect.DeepEqual(got, []string{"Other printer"}) {
+		t.Errorf("update after the retry = %v", got)
 	}
 }

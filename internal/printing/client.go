@@ -221,18 +221,12 @@ func (c *Client) Jobs(ctx context.Context, limit int) ([]apitypes.Job, error) {
 	var jobs []apitypes.Job
 	seen := map[int]int{} // job id -> index in jobs
 	for _, which := range []string{"not-completed", "completed"} {
-		m := c.request(goipp.OpGetJobs)
-		m.Operation.Add(goipp.MakeAttribute("which-jobs", goipp.TagKeyword, goipp.String(which)))
-		m.Operation.Add(keywords("requested-attributes", jobAttrs...))
-		rsp, err := c.do(ctx, m, nil)
+		groups, err := c.getJobs(ctx, which)
 		if err != nil {
-			return nil, fmt.Errorf("get-jobs %s: %w", which, err)
+			return nil, err
 		}
-		for _, g := range rsp.AttrGroups() {
-			if g.Tag != goipp.TagJobGroup {
-				continue
-			}
-			j := toJob(g.Attrs)
+		for _, attrs := range groups {
+			j := toJob(attrs)
 			// A job that finished between the two requests is in both;
 			// the later (completed) entry wins.
 			if i, ok := seen[j.ID]; ok {
@@ -250,6 +244,46 @@ func (c *Client) Jobs(ctx context.Context, limit int) ([]apitypes.Job, error) {
 		jobs = jobs[:limit]
 	}
 	return jobs, nil
+}
+
+// ActiveJobs returns the ids, ascending, of the jobs a restart must wait for:
+// pending (3), processing (5) and stopped (6). Held jobs (4) wait for their
+// release and survive a restart, so they are left out.
+func (c *Client) ActiveJobs(ctx context.Context) ([]int, error) {
+	groups, err := c.getJobs(ctx, "not-completed")
+	if err != nil {
+		return nil, err
+	}
+	ids := []int{}
+	for _, attrs := range groups {
+		switch first(attrs, "job-state") {
+		case "3", "5", "6":
+			if id := ints(attrs, "job-id"); len(id) > 0 {
+				ids = append(ids, id[0])
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// getJobs sends one Get-Jobs for which-jobs=which and returns the attributes
+// of each job group.
+func (c *Client) getJobs(ctx context.Context, which string) ([]goipp.Attributes, error) {
+	m := c.request(goipp.OpGetJobs)
+	m.Operation.Add(goipp.MakeAttribute("which-jobs", goipp.TagKeyword, goipp.String(which)))
+	m.Operation.Add(keywords("requested-attributes", jobAttrs...))
+	rsp, err := c.do(ctx, m, nil)
+	if err != nil {
+		return nil, fmt.Errorf("get-jobs %s: %w", which, err)
+	}
+	var groups []goipp.Attributes
+	for _, g := range rsp.AttrGroups() {
+		if g.Tag == goipp.TagJobGroup {
+			groups = append(groups, g.Attrs)
+		}
+	}
+	return groups, nil
 }
 
 // Job returns one job, or ErrNotFound.

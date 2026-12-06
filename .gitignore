@@ -1,5 +1,7 @@
 /pagewire
 test/integration/token
+test/integration/drivers.lock
+deploy/compose/agent-token
 ui/node_modules/
 ui/dist/*
 !ui/dist/.keep

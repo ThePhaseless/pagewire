@@ -380,6 +380,42 @@ func TestJobsDeduplicatesAJobFinishingBetweenRequests(t *testing.T) {
 	}
 }
 
+// TestActiveJobs: one Get-Jobs not-completed; pending, processing and stopped
+// jobs count, ascending; a held job does not.
+func TestActiveJobs(t *testing.T) {
+	c, reqs := ippServer(t, func(req *goipp.Message) *goipp.Message {
+		rsp := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, req.RequestID)
+		for _, j := range [][2]int32{{9, 5}, {2, 4}, {7, 6}, {3, 3}} {
+			rsp.Groups.Add(goipp.Group{Tag: goipp.TagJobGroup, Attrs: goipp.Attributes{
+				goipp.MakeAttribute("job-id", goipp.TagInteger, goipp.Integer(j[0])),
+				goipp.MakeAttribute("job-state", goipp.TagEnum, goipp.Integer(j[1])),
+			}})
+		}
+		return rsp
+	})
+	ids, err := c.ActiveJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ids, []int{3, 7, 9}) {
+		t.Errorf("ActiveJobs() = %v, want [3 7 9]", ids)
+	}
+	r := reqs()
+	if len(r) != 1 || goipp.Op(r[0].Code) != goipp.OpGetJobs || attrString(r[0].Operation, "which-jobs") != "not-completed" {
+		t.Errorf("requests = %v, want one Get-Jobs which-jobs=not-completed", r)
+	}
+}
+
+func TestActiveJobsError(t *testing.T) {
+	c, _ := ippServer(t, func(req *goipp.Message) *goipp.Message {
+		return goipp.NewResponse(goipp.DefaultVersion, goipp.StatusErrorInternal, req.RequestID)
+	})
+	var ie *IPPError
+	if _, err := c.ActiveJobs(context.Background()); !errors.As(err, &ie) {
+		t.Errorf("ActiveJobs() = %v, want an IPPError", err)
+	}
+}
+
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, errors.New("disk on fire") }

@@ -17,7 +17,7 @@ func TestAllowedHosts(t *testing.T) {
 	e := newEnv(t, func(d *Deps) {
 		d.UI = uiFS
 		d.AllowedHosts = []string{"localhost", "127.0.0.1", "[::1]", " Pagewire.Example "}
-		d.Agent = Agent{Tokens: tokenSource{token: "secret"}, Report: func(_ context.Context, _ device.AgentReport) (device.DesiredState, error) {
+		d.Agent = Agent{Token: testToken, Report: func(_ context.Context, _ device.AgentReport) (device.DesiredState, error) {
 			return device.DesiredState{}, nil
 		}}
 	})
@@ -54,7 +54,7 @@ func TestAllowedHosts(t *testing.T) {
 	// The internal listener has no Host check.
 	req := httptest.NewRequestWithContext(t.Context(), "POST", device.AgentReportPath, strings.NewReader(`{}`))
 	req.Host = "evil.example"
-	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	rec := httptest.NewRecorder()
 	e.internal.ServeHTTP(rec, req)
 	if rec.Code != 200 {

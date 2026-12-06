@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Runs a deploy/compose layout end to end with the locally built images and
+# TestStaticLayout: start, hardening, a print and a scan, a panel restart that
+# leaves the device's services running, a device restart, and a clean stop.
+# Usage, from the repo root: bash test/integration/static.sh host|ports
+# Needs the external network proxy (docker network create proxy) and the token
+# in test/integration/token. Every wait follows an event (a log line, an engine
+# event, the panel's SSE stream) up to one deadline, and says how it ended.
+set -euo pipefail
+
+layout=${1:?usage: static.sh host|ports}
+case $layout in
+host | ports) ;;
+*) echo "unknown layout $layout (want host or ports)" >&2 && exit 2 ;;
+esac
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$repo"
+
+export PAGEWIRE_IMAGE=${PAGEWIRE_IMAGE:-localhost/pagewire:dev}
+export PAGEWIRE_DEVICE_IMAGE=${PAGEWIRE_DEVICE_IMAGE:-localhost/pagewire-device:dev}
+# No USB device in this test: the container's own gid stands in for the udev group.
+export PAGEWIRE_USB_GID=${PAGEWIRE_USB_GID:-65532}
+export PAGEWIRE_TOKEN_FILE=${PAGEWIRE_TOKEN_FILE:-$repo/test/integration/token}
+export PAGEWIRE_ALLOWED_HOSTS=127.0.0.1 PAGEWIRE_DEVICE_NAME=it
+# The runner's default-route source address: what the device advertises in
+# both layouts (set here for ports, found on its own on the host network).
+PAGEWIRE_ADVERTISE_ADDRESS=$(ip -4 -o route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+export PAGEWIRE_ADVERTISE_ADDRESS
+test -n "$PAGEWIRE_ADVERTISE_ADDRESS" || { echo "no default route" >&2 && exit 1; }
+
+compose() {
+	docker compose -p pagewire-static -f "deploy/compose/compose.$layout.yaml" -f test/integration/compose.static.yaml "$@"
+}
+
+finish() {
+	local rc=$?
+	if [ "$rc" -ne 0 ]; then
+		compose logs --tail=500 || true
+		docker ps -a || true
+	fi
+	compose down -v || true
+	exit "$rc"
+}
+trap finish EXIT
+
+# await <what> <seconds> <pattern> <command...>: success when the command's
+# output matches the pattern, failure when the command ends first, timeout at
+# the deadline. The command is a stream (docker logs -f, docker events).
+await() {
+	local what=$1 secs=$2 pattern=$3 start=$SECONDS
+	shift 3
+	if grep -m1 -q -- "$pattern" <(timeout "$secs" "$@" 2>&1); then
+		echo "wait for $what: success after $((SECONDS - start)) s"
+		return 0
+	fi
+	if [ $((SECONDS - start)) -ge "$secs" ]; then
+		echo "wait for $what: timeout after $secs s" >&2
+	else
+		echo "wait for $what: failure, the stream ended after $((SECONDS - start)) s" >&2
+	fi
+	return 1
+}
+
+phase() {
+	echo "--- phase $1"
+	PAGEWIRE_IT_PHASE=$1 go test -tags integration,static -count=1 -run '^TestStaticLayout$' ./test/integration/...
+}
+
+# pids prints the pids of airsane and sim-printer-0 as s6 sees them.
+pids() {
+	local s
+	for s in airsane sim-printer-0; do
+		docker exec "$device" s6-svstat -o pid "/run/service/$s"
+	done
+}
+
+fail() {
+	echo "FAIL: $*" >&2
+	exit 1
+}
+
+since=$(date +%s)
+compose up -d
+panel=$(compose ps -q panel)
+device=$(compose ps -q device)
+await "the panel to serve" 60 'pagewire serving' docker logs -f --since "$since" "$panel"
+
+# Hardening as the engine reports it, then the capability sets of every process.
+check() { # <container> <user>
+	local c=$1 user=$2 got
+	got=$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{len .HostConfig.CapAdd}} {{.Config.User}}' "$c")
+	[ "$got" = "true false 0 $user" ] || fail "$c: read-only, privileged, added caps, user = $got; want true false 0 $user"
+	docker inspect --format '{{json .HostConfig.SecurityOpt}}' "$c" | grep -q 'no-new-privileges' || fail "$c: no no-new-privileges"
+	# Podman's compat inspect lists the dropped capabilities instead of ALL;
+	# the bounding sets below decide either way.
+	docker inspect --format '{{json .HostConfig.CapDrop}}' "$c" | grep -q 'ALL' || echo "$c: CapDrop $(docker inspect --format '{{json .HostConfig.CapDrop}}' "$c")"
+}
+check "$panel" 65532:65532
+check "$device" 65532:65532
+# The panel image has no shell: read its one process from the host.
+caps=$(grep -E '^Cap(Eff|Prm|Bnd):' "/proc/$(docker inspect --format '{{.State.Pid}}' "$panel")/status")
+caps+=$'\n'$(docker exec "$device" sh -c 'grep -s -H -E "^Cap(Eff|Prm|Bnd):" /proc/[0-9]*/status')
+echo "$caps" | grep -q 'CapBnd' || fail "no capability sets read"
+if echo "$caps" | grep -v -E ':[[:space:]]*0+$'; then
+	fail "a process holds capabilities"
+fi
+ids=$(docker exec "$device" sh -c 'grep -s -H -E "^(Uid|Gid):" /proc/[0-9]*/status')
+echo "$ids" | grep -q 'Uid:' || fail "no process ids read"
+if echo "$ids" | grep -v -E '(Uid|Gid):[[:space:]]+65532([[:space:]]+65532){3}$'; then
+	fail "a process runs with another uid or gid than 65532"
+fi
+
+phase first
+before=$(pids)
+if echo "$before" | grep -qx -- '-1'; then fail "a service is down: pids $before"; fi
+[ "$(echo "$before" | wc -w)" = 2 ] || fail "airsane and sim-printer-0 pids: $before"
+
+since=$(date +%s)
+docker restart "$panel"
+await "the restarted panel to serve" 60 'pagewire serving' docker logs -f --since "$since" "$panel"
+phase after-panel-restart
+after=$(pids)
+[ "$after" = "$before" ] || fail "device services restarted with the panel: pids $before, then $after"
+
+since=$(date +%s)
+docker restart "$device"
+await "the device to start" 60 ' start ' docker events --since "$since" --filter "container=$device" --filter event=start
+phase after-device-restart
+
+# Pagewire creates no containers of its own.
+if docker ps -a --format '{{.Names}}' | grep '^pagewire-device-'; then
+	fail "containers named pagewire-device-*"
+fi
+
+start=$(date +%s%N)
+docker stop -t 15 "$device"
+ms=$((($(date +%s%N) - start) / 1000000))
+code=$(docker inspect --format '{{.State.ExitCode}}' "$device")
+echo "device stopped in $ms ms with exit code $code"
+[ "$code" = 0 ] || fail "device exit code $code, want 0"
+[ "$ms" -le 12000 ] || fail "device stop took $ms ms, want 12 s at most"
+echo "static layout $layout: ok"

@@ -12,6 +12,7 @@ import type {
   PrintResult,
   Status,
   StatusPrinter,
+  StatusRestart,
   Warning,
 } from "../gen/api";
 import { detectFormat, formatAccepted, Print } from "./Print";
@@ -203,6 +204,35 @@ const base: Status = {
 };
 
 const ready: Status = { ...base, printers: [printer()] };
+
+/** `ready` with one pending restart of the printer's device container. */
+const restarting = (r: Partial<StatusRestart>): Status => ({
+  ...ready,
+  workloads: [
+    {
+      node: "",
+      phase: "running",
+      mode: "usb",
+      message: "",
+      advertised: [],
+      blobs: [],
+      restarts: [
+        {
+          scope: "container",
+          reason: "a USB device cannot be opened",
+          since: "2026-11-24T17:00:00Z",
+          deadline: "2026-11-24T17:30:00Z",
+          held: [],
+          refused: [],
+          scanners: [],
+          waiting: [],
+          unfollowed: [],
+          ...r,
+        },
+      ],
+    },
+  ],
+});
 const both: Status = { ...base, printers: [printer(), samsung] };
 
 const config: Config = {
@@ -686,6 +716,43 @@ describe("Print view", () => {
     ).toBeTruthy();
     await press(printButton());
     expect(uploads[0]?.options.copies).toBe(3);
+  });
+
+  test("a printer held for a restart still prints and says its jobs wait", async () => {
+    const { upload, uploads } = fakeUpload();
+    const { container } = await renderPrint(restarting({ held: ["hp"] }), upload);
+    expect(screen.getByText("New jobs wait until the device restarts")).toBeTruthy();
+    await pick(container, [new File(["%PDF-1.7\n"], "a.pdf")]);
+    await waitFor(() => expect(printButton().hasAttribute("disabled")).toBe(false));
+    await press(printButton());
+    expect(uploads).toHaveLength(1);
+  });
+
+  test("a printer refused for a restart cannot print until it restarts", async () => {
+    const { container } = await renderPrint(restarting({ refused: ["hp"] }), fakeUpload().upload);
+    expect(screen.getByText("Restarting soon; printing resumes after the restart")).toBeTruthy();
+    await pick(container, [new File(["%PDF-1.7\n"], "a.pdf")]);
+    await waitFor(() => expect(within(row("a.pdf")).getByText(/Ready to print/)).toBeTruthy());
+    expect(printButton().hasAttribute("disabled")).toBe(true);
+  });
+
+  test("a device-restarting answer shows the restart text on the row and in the toast", async () => {
+    const { upload, uploads } = fakeUpload();
+    const { container } = await renderPrint(ready, upload);
+    await pick(container, [new File(["%PDF-1.7\n"], "a.pdf")]);
+    await waitFor(() => expect(printButton().hasAttribute("disabled")).toBe(false));
+    await press(printButton());
+    const detail = "MFP restarts once the work in progress ends; try again after the restart";
+    await act(async () => uploads[0]?.fail(problem(503, "device-restarting", detail)));
+    expect(row("a.pdf").textContent).toContain(
+      "Restarting soon; printing resumes after the restart",
+    );
+    expect(document.body.textContent).not.toContain(detail);
+    expect(
+      toastQueue.visibleToasts.some(
+        (t) => t.content.description === "Restarting soon; printing resumes after the restart",
+      ),
+    ).toBe(true);
   });
 
   test("printing is off while the connection to pagewire is down", async () => {

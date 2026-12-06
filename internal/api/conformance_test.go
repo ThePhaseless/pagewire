@@ -595,6 +595,15 @@ func populatedUSB(t *testing.T) (apitypes.Status, apitypes.Setup) {
 			Phase: "running", Mode: "usb",
 			Advertised: []apitypes.AdvertisedService{{Type: "_ipp._tcp", Name: "MFP", Port: 60000}},
 			Blobs:      []device.BlobStatus{{ID: "hplip-plugin", Version: "3.24.4", State: "installed"}},
+			Restarts: []apitypes.StatusRestart{{
+				Scope: "printer-app-hplip", Reason: "HP plug-in installed", Since: at, Deadline: at.Add(device.DrainDeadline),
+				Held: []string{"p1"}, Refused: []string{}, Scanners: []string{"s1"},
+				Waiting:    []apitypes.StatusRestartWait{{Kind: device.ActivityJob, ID: "p1", Name: "MFP", Job: 7}},
+				Unfollowed: []string{},
+			}},
+		}, {
+			Node: "n2", Phase: "running", Mode: "usb", Advertised: []apitypes.AdvertisedService{}, Blobs: []device.BlobStatus{},
+			Restarts: []apitypes.StatusRestart{},
 		}},
 		Devices:   []apitypes.DetectedDevice{{Device: dev, CanPrint: true, CanScan: true, PrinterID: "p1", ScannerID: "s1", PrinterDecision: &pdec, ScannerDecision: &sdec}},
 		Reconcile: []apitypes.ReconcileItem{{Item: "workload/default", OK: true, At: at}},
@@ -602,7 +611,7 @@ func populatedUSB(t *testing.T) (apitypes.Status, apitypes.Setup) {
 	np, ns := p, s
 	np.Defaults, ns.Defaults = config.PrintDefaults{}, config.ScanDefaults{}
 	setup := apitypes.Setup{
-		Backend: "k8s", USBResourceConfigured: true,
+		Backend: "devices", USBResourceConfigured: true,
 		Devices: []apitypes.DetectedDevice{{
 			Device: dev, CanPrint: true, CanScan: true, SuggestedPrinter: &np, SuggestedScanner: &ns,
 			PrinterDecision: &pdec, ScannerDecision: &sdec,
@@ -768,7 +777,16 @@ func runRoutes(t *testing.T, st apitypes.Status, setup apitypes.Setup, populated
 			State: apitypes.EULAAvailable, TextSHA256: &textSHA, Text: &text,
 		}}
 	}
-	e := newEnv(t, func(d *Deps) { d.Setup = fake })
+	refuse := false
+	e := newEnv(t, func(d *Deps) {
+		d.Setup = fake
+		d.Refuse = func(string, string) string {
+			if refuse {
+				return "MFP restarts once the work in progress ends; try again after the restart"
+			}
+			return ""
+		}
+	})
 	e.status.st = st
 	byID := 404
 	if populated {
@@ -813,6 +831,11 @@ func runRoutes(t *testing.T, st apitypes.Status, setup apitypes.Setup, populated
 	b, _ := io.ReadAll(body)
 	c.call("POST /api/v1/printers/{id}/print", "POST", printPath, string(b), 202, "Content-Type", ct)
 	c.call("POST /api/v1/printers/{id}/print", "POST", "/api/v1/printers/nope/print", string(b), 404, "Content-Type", ct)
+	// A pending device restart refuses new work with the device-restarting problem.
+	refuse = true
+	c.call("POST /api/v1/printers/{id}/print", "POST", printPath, string(b), 503, "Content-Type", ct)
+	c.call("POST /api/v1/scans", "POST", "/api/v1/scans", `{"scanner":"s1","source":"platen","resolution":300,"colorMode":"color","format":"pdf"}`, 503)
+	refuse = false
 
 	// Config: applied without usb, PUT and PATCH success, both 412s, invalid.
 	c.call("PUT /api/v1/config", "PUT", "/api/v1/config", v2Body, 201, "If-None-Match", "*")

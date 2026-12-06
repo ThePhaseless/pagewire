@@ -1,0 +1,36 @@
+{
+  "services": [
+    {
+      "name": "printer-app-hplip",
+      "kind": "printer-app",
+      "env": {
+        "APP": "hplip-printer-app",
+        "FAMILY": "hplip",
+        "PORT": "8002"
+      },
+      "hash": "592ed5ee8b443d1b70dd0b26cf5887c8326b99c7777e2c79706b1a604a5b37ec",
+      "printers": [
+        "printer"
+      ],
+      "scanners": []
+    },
+    {
+      "name": "airsane",
+      "kind": "airsane",
+      "env": {
+        "PORT": "8090"
+      },
+      "hash": "47802d435d8058ab9b8f86fd9bb42ea13cbef6a8c968836b8d59acd549dff9ec",
+      "printers": [],
+      "scanners": [
+        "scanner"
+      ]
+    }
+  ],
+  "files": {
+    "/run/pagewire/airsane/access.conf": "# Empty: access from anywhere (see SECURITY.md).\n",
+    "/run/pagewire/airsane/ignore.conf": "escl:.*\nairscan:.*\n",
+    "/run/pagewire/airsane/options.conf": "# AirSane per-device options; none are needed.\n",
+    "/run/pagewire/sane.d/dll.conf": "hpaio\n"
+  }
+}

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# /var/ipp-usb and /var/log/ipp-usb link here (Dockerfile base); ipp-usb cannot create a directory through a dangling link.
+mkdir -p /run/state/ipp-usb /run/state/ipp-usb-log
+exec /usr/local/sbin/ipp-usb standalone

@@ -1,0 +1,31 @@
+ipp-usb 0.9.34 exits with "This program requires root privileges" in the
+standalone, debug and check modes when its effective uid is not 0 (main.go,
+the only uid check in its source).
+
+pagewire's device container runs every daemon as uid 65532 with no
+capabilities, and reaches the USB device nodes by node ownership or a host
+group, so root brings ipp-usb nothing there. This change removes the check;
+ipp-usb then works as any uid that can open the USB nodes and write its state
+and log directories. Not sent upstream: upstream runs ipp-usb as a root
+system service.
+
+ipp-usb is licensed under the BSD 2-Clause License (BSD-2-Clause; see
+LICENSE in its source). This patch modifies main.go and is distributed under
+the same licence.
+
+diff --git a/main.go b/main.go
+index 444d5ef..3700b86 100644
+--- a/main.go
++++ b/main.go
+@@ -311,11 +311,6 @@ func main() {
+ 		os.Exit(0)
+ 	}
+ 
+-	// Check user privileges
+-	if os.Geteuid() != 0 {
+-		InitLog.Exit(0, "This program requires root privileges")
+-	}
+-
+ 	// If mode is "check", we are done
+ 	if params.Mode == RunCheck {
+ 		os.Exit(0)

@@ -1,5 +1,5 @@
 // Package sim is the simulated device backend: in-process virtual devices on
-// 127.0.0.1 instead of a device pod. For one workload spec it serves a
+// 127.0.0.1 instead of a device container. For one workload spec it serves a
 // virtual IPP printer (go-mfp) per ipp-usb and sim printer, a fake PAPPL
 // system (papplfake) per PAPPL family with devices derived from that family's
 // printers, and a virtual eSCL scanner (go-mfp) per scanner, each with the
@@ -68,8 +68,8 @@ type Options struct {
 
 var _ device.Backend = (*Backend)(nil)
 
-// Backend is the simulated device.Backend. It implements neither
-// device.PodRestarter nor device.AgentTokenSource.
+// Backend is the simulated device.Backend. Its agent reports in-process, so
+// it needs no agent token.
 type Backend struct {
 	opts   Options
 	inv    device.Inventory
@@ -191,7 +191,7 @@ func (b *Backend) Apply(ctx context.Context, specs []*device.Spec) error {
 		return b.papplURLs[u]
 	}
 	b.core, b.stop = core, cancel
-	go core.Loop(runCtx, b.report)
+	go func() { _ = core.Loop(runCtx, b.report) }()
 	return nil
 }
 

@@ -5,14 +5,14 @@ import "time"
 // Time rules. The loop has no ticker: each rule that holds until an instant
 // records it in the step's wakeAt, and the loop sleeps until the earliest.
 const (
-	startGrace   = 30 * time.Second // a young pod's connection-refused queue still shows starting
-	replugDelay  = 30 * time.Second // a replug key restarts the pod after it held this long
-	detectLimit  = 30 * time.Second // Detect restarts pods at most once per this
+	startGrace  = 30 * time.Second // a young pod's connection-refused queue still shows starting
+	detectLimit = 30 * time.Second // Detect bumps Recheck at most once per this
+	// shortcut: a host that dies sends nothing; a closed connection is already noticed, a silent one only by this deadline
 	agentGap     = 45 * time.Second // a report older than this shows "Device agent not reporting"
 	endpointPoll = 60 * time.Second // the endpoint watchers' query interval, IPP notifications or not
 	pendingWait  = 5 * time.Minute  // how long a pending or running pod is waited for before the first report
 
-	retryMin = 30 * time.Second // the first Apply, caps and node-list retry
+	retryMin = 30 * time.Second // the first Apply, Observe and caps retry
 	retryMax = 5 * time.Minute
 )
 
@@ -44,6 +44,7 @@ func silent(now, at time.Time) bool { return !now.Before(at.Add(agentGap)) }
 
 // retryDelay is the wait after fails consecutive failures: 30 s, doubling,
 // capped at 5 min; 0 for no failure.
+// shortcut: a failed Apply, Observe or capabilities query has no event when it clears; an event from the failing side would make it reactive
 func retryDelay(fails int) time.Duration {
 	if fails <= 0 {
 		return 0

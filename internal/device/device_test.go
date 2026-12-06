@@ -322,13 +322,26 @@ func TestJSONNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := slices.Sorted(maps.Keys(report))
-	if want := []string{"appliedHash", "attached", "blobs", "desiredVersion", "eulas", "instance", "inventory", "podUid", "probeNodes", "queues", "seq", "services", "wait", "workload"}; !reflect.DeepEqual(keys, want) {
+	if want := []string{"advertiseAddress", "appliedHash", "attached", "blobs", "desiredVersion", "drains", "eulas", "instance", "inventory", "message", "phase", "podUid", "ports", "probeNodes", "queues", "reachAddress", "seq", "services", "usbDenied", "wait", "workload"}; !reflect.DeepEqual(keys, want) {
 		t.Errorf("AgentReport keys %v, want %v", keys, want)
 	}
 	if report["attached"] != nil || report["probeNodes"] != nil {
 		t.Errorf("nil Attached and ProbeNodes must encode as null: %v", report)
 	}
-	if got := mustJSON(DesiredState{}); !strings.Contains(got, `"stageEulas"`) || !strings.Contains(got, `"queues"`) || !strings.Contains(got, `"version":""`) {
+	if got := mustJSON(Ports{IPP: 1, IPPUSBMin: 2, IPPUSBMax: 3, ESCL: 4}); got != `{"ipp":1,"ippUsbMin":2,"ippUsbMax":3,"escl":4}` {
+		t.Errorf("Ports JSON: %s", got)
+	}
+	if got := mustJSON(Activity{Kind: ActivityJob, ID: "p", Service: "s", Job: 7}); got != `{"kind":"job","id":"p","service":"s","job":7}` {
+		t.Errorf("Activity JSON: %s", got)
+	}
+	got = mustJSON(Drain{})
+	for _, key := range []string{`"scope"`, `"reason"`, `"since"`, `"deadline"`, `"held"`, `"refused"`, `"scanners"`, `"waiting"`, `"unfollowed"`} {
+		if !strings.Contains(got, key) {
+			t.Errorf("Drain JSON %s lacks %s", got, key)
+		}
+	}
+	if got := mustJSON(DesiredState{}); !strings.Contains(got, `"stageEulas"`) || !strings.Contains(got, `"queues"`) || !strings.Contains(got, `"version":""`) ||
+		!strings.Contains(got, `"spec":null`) || !strings.Contains(got, `"activity":null`) || !strings.Contains(got, `"recheck":0`) {
 		t.Errorf("DesiredState JSON: %s", got)
 	}
 	got = mustJSON(QueueSpec{})
@@ -389,6 +402,14 @@ func TestDesiredStateVersion(t *testing.T) {
 	if DesiredStateVersion(DesiredState{Queues: []QueueSpec{}}) != DesiredStateVersion(DesiredState{}) {
 		t.Error("nil and empty queues version differently")
 	}
+	if DesiredStateVersion(DesiredState{Activity: []Activity{}}) != DesiredStateVersion(DesiredState{}) {
+		t.Error("nil and empty activity version differently")
+	}
+	withSpec := base()
+	withSpec.Spec = &Spec{Node: "n"}
+	if DesiredStateVersion(withSpec) != v {
+		t.Error("Spec changes the version; Hash already covers it")
+	}
 
 	changes := map[string]func(*DesiredState){
 		"queue name":   func(ds *DesiredState) { ds.Queues[0].Name = "Hall" },
@@ -397,6 +418,8 @@ func TestDesiredStateVersion(t *testing.T) {
 		"queue device": func(ds *DesiredState) { ds.Queues[0].Device.Serial = "S1" },
 		"hash":         func(ds *DesiredState) { ds.Hash = "other" },
 		"stage EULAs":  func(ds *DesiredState) { ds.StageEULAs = nil },
+		"activity":     func(ds *DesiredState) { ds.Activity = []Activity{{Kind: ActivityUpload, ID: "office"}} },
+		"recheck":      func(ds *DesiredState) { ds.Recheck = 1 },
 	}
 	for name, change := range changes {
 		t.Run("changes on "+name, func(t *testing.T) {
@@ -406,5 +429,21 @@ func TestDesiredStateVersion(t *testing.T) {
 				t.Errorf("changing %s did not change the version", name)
 			}
 		})
+	}
+}
+
+func TestSansActivity(t *testing.T) {
+	a := DesiredState{Hash: "h", Recheck: 2, Activity: []Activity{{Kind: ActivityScan, ID: "s"}}}
+	b := a
+	b.Activity = nil
+	if !reflect.DeepEqual(a.SansActivity(), b.SansActivity()) {
+		t.Error("an activity-only change does not compare equal without activity")
+	}
+	if a.Activity == nil {
+		t.Error("SansActivity modified its receiver")
+	}
+	b.Recheck = 3
+	if reflect.DeepEqual(a.SansActivity(), b.SansActivity()) {
+		t.Error("a recheck change compares equal without activity")
 	}
 }

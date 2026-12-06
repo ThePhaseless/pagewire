@@ -103,6 +103,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// shortcut: proxies close idle streams; a keepalive has no event to replace it
 	t := time.NewTicker(s.d.heartbeat)
 	defer t.Stop()
 	for {

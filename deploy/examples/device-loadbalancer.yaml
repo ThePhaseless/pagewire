@@ -1,0 +1,73 @@
+# Variant: the device container's printer and scanner ports behind a Service of
+# type LoadBalancer instead of the node's network. It needs a LoadBalancer
+# implementation that hands out LAN addresses (MetalLB is one). mDNS is off, since
+# multicast does not cross the load balancer: clients add the printers by address
+# (ipp://<LoadBalancer IP>:8001/...). No pod then needs hostNetwork, so the printing
+# namespace may use the baseline Pod Security level.
+#
+# This fits one USB node: with several, the Service would spread one address over
+# different device containers. Then use deploy/examples/device-multus.yaml, or one
+# copy of this Service per node with its own selector.
+#
+# Split the file in your own kustomization: the Service is a resource, the DaemonSet
+# a patch over deploy/device:
+#   resources:
+#     - <path to pagewire>/deploy/device
+#     - device-loadbalancer-service.yaml
+#   patches:
+#     - path: device-loadbalancer-daemonset.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: pagewire-device
+  namespace: printing
+  # Pin the address your implementation assigns (for MetalLB the annotation
+  # metallb.io/loadBalancerIPs), so PAGEWIRE_ADVERTISE_ADDRESS below stays right.
+spec:
+  type: LoadBalancer
+  # Keeps the client's address and only routes to the node running the pod.
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: pagewire-device
+  ports:
+    # The five printer-application ports (PAGEWIRE_IPP_PORT and the next four).
+    - {name: ipp-1, port: 8001, targetPort: 8001, protocol: TCP}
+    - {name: ipp-2, port: 8002, targetPort: 8002, protocol: TCP}
+    - {name: ipp-3, port: 8003, targetPort: 8003, protocol: TCP}
+    - {name: ipp-4, port: 8004, targetPort: 8004, protocol: TCP}
+    - {name: ipp-5, port: 8005, targetPort: 8005, protocol: TCP}
+    # AirSane's eSCL port (PAGEWIRE_ESCL_PORT).
+    - {name: escl, port: 8090, targetPort: 8090, protocol: TCP}
+    # ipp-usb's range (PAGEWIRE_IPPUSB_PORTS).
+    - {name: ippusb-0, port: 60000, targetPort: 60000, protocol: TCP}
+    - {name: ippusb-1, port: 60001, targetPort: 60001, protocol: TCP}
+    - {name: ippusb-2, port: 60002, targetPort: 60002, protocol: TCP}
+    - {name: ippusb-3, port: 60003, targetPort: 60003, protocol: TCP}
+    - {name: ippusb-4, port: 60004, targetPort: 60004, protocol: TCP}
+    - {name: ippusb-5, port: 60005, targetPort: 60005, protocol: TCP}
+    - {name: ippusb-6, port: 60006, targetPort: 60006, protocol: TCP}
+    - {name: ippusb-7, port: 60007, targetPort: 60007, protocol: TCP}
+    - {name: ippusb-8, port: 60008, targetPort: 60008, protocol: TCP}
+    - {name: ippusb-9, port: 60009, targetPort: 60009, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: pagewire-device
+  namespace: printing
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pagewire-device
+  template:
+    spec:
+      hostNetwork: false
+      dnsPolicy: ClusterFirst
+      containers:
+        - name: device
+          env:
+            - name: PAGEWIRE_MDNS
+              value: "off"
+            # The LoadBalancer IP the Service gets; printer URIs carry it.
+            - name: PAGEWIRE_ADVERTISE_ADDRESS
+              value: 192.0.2.10 # CHANGE ME

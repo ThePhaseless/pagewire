@@ -14,10 +14,10 @@ import (
 )
 
 func TestSetupOffice(t *testing.T) {
-	h := newHarness(t, Options{BackendName: BackendK8s, USBAvailable: true})
+	h := newHarness(t, Options{BackendName: BackendDevices, USBAvailable: true})
 	h.report(t, "office")
 	s := h.c.Setup()
-	if !s.Required || s.Backend != "k8s" || !s.USBResourceConfigured || len(s.Devices) != 4 {
+	if !s.Required || s.Backend != "devices" || !s.USBResourceConfigured || len(s.Devices) != 4 {
 		t.Fatalf("setup %+v", s)
 	}
 	byVendor := map[string]apitypes.DetectedDevice{}
@@ -179,4 +179,20 @@ func TestSetupEULAs(t *testing.T) {
 			t.Fatalf("setup %+v", s)
 		}
 	})
+}
+
+// With the devices backend, USB is available while a device container reports.
+func TestSetupDevicesUSBAvailable(t *testing.T) {
+	h := newHarness(t, Options{BackendName: BackendDevices})
+	if h.c.Setup().USBResourceConfigured {
+		t.Fatal("USB available before any device container reported")
+	}
+	h.reportOn(t, "n1", "office")
+	if !h.c.Setup().USBResourceConfigured {
+		t.Fatal("USB unavailable while a device container reports")
+	}
+	h.clock.add(agentGap)
+	if h.c.Setup().USBResourceConfigured {
+		t.Fatal("USB available after the device container went silent")
+	}
 }

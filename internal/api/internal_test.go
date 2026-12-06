@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -10,25 +9,15 @@ import (
 	"github.com/ThePhaseless/pagewire/internal/device"
 )
 
-type tokenSource struct {
-	token string
-	err   error
-	calls *int
-}
+// testToken is a valid agent token (MinAgentToken characters).
+const testToken = "0123456789abcdef0123456789abcdef"
 
-func (s tokenSource) AgentToken(context.Context) (string, error) {
-	if s.calls != nil {
-		*s.calls++
-	}
-	return s.token, s.err
-}
-
-func agentEnv(t *testing.T, tokens device.AgentTokenSource) (*testEnv, *[]device.AgentReport) {
+func agentEnv(t *testing.T, token string) (*testEnv, *[]device.AgentReport) {
 	t.Helper()
 	var got []device.AgentReport
 	e := newEnv(t, func(d *Deps) {
 		d.Agent = Agent{
-			Tokens: tokens,
+			Token: token,
 			Report: func(_ context.Context, r device.AgentReport) (device.DesiredState, error) {
 				got = append(got, r)
 				return device.DesiredState{Hash: "h"}, nil
@@ -50,19 +39,19 @@ func report(e *testEnv, auth, body string) *httptest.ResponseRecorder {
 
 func TestAgentReportAuth(t *testing.T) {
 	body := `{"podUid":"p1","workload":"n1"}`
+	short := testToken[:MinAgentToken-1]
 	for name, tc := range map[string]struct {
-		tokens device.AgentTokenSource
-		auth   string
+		token string
+		auth  string
 	}{
-		"no token source":    {nil, "Bearer secret"},
-		"token source error": {tokenSource{err: errors.New("no secret")}, "Bearer secret"},
-		"empty token":        {tokenSource{}, "Bearer "},
-		"wrong token":        {tokenSource{token: "secret"}, "Bearer wrong"},
-		"no header":          {tokenSource{token: "secret"}, ""},
-		"wrong scheme":       {tokenSource{token: "secret"}, "Basic secret"},
+		"no token":     {"", "Bearer "},
+		"short token":  {short, "Bearer " + short},
+		"wrong token":  {testToken, "Bearer wrong"},
+		"no header":    {testToken, ""},
+		"wrong scheme": {testToken, "Basic " + testToken},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e, got := agentEnv(t, tc.tokens)
+			e, got := agentEnv(t, tc.token)
 			wantProblem(t, report(e, tc.auth, body), 401, "unauthorized")
 			if len(*got) != 0 {
 				t.Fatal("report reached the controller")
@@ -71,24 +60,9 @@ func TestAgentReportAuth(t *testing.T) {
 	}
 }
 
-func TestAgentHeaderCheckedBeforeToken(t *testing.T) {
-	calls := 0
-	e, _ := agentEnv(t, tokenSource{token: "secret", calls: &calls})
-	for _, auth := range []string{"", "Bearer", "Basic secret", "Bearer "} {
-		wantProblem(t, report(e, auth, `{}`), 401, "unauthorized")
-	}
-	if calls != 0 {
-		t.Fatalf("token fetched %d times for requests without a bearer token", calls)
-	}
-	wantProblem(t, report(e, "Bearer wrong", `{}`), 401, "unauthorized")
-	if calls != 1 {
-		t.Fatalf("token fetched %d times, want 1", calls)
-	}
-}
-
 func TestAgentReport(t *testing.T) {
-	e, got := agentEnv(t, tokenSource{token: "secret"})
-	rec := report(e, "Bearer secret", `{"podUid":"p1","workload":"n1","attached":[{"vendorId":"03f0","productId":"2754","bus":1,"address":4}]}`)
+	e, got := agentEnv(t, testToken)
+	rec := report(e, "Bearer "+testToken, `{"podUid":"p1","workload":"n1","attached":[{"vendorId":"03f0","productId":"2754","bus":1,"address":4}]}`)
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
@@ -99,12 +73,20 @@ func TestAgentReport(t *testing.T) {
 	if len(*got) != 1 || (*got)[0].PodUID != "p1" || (*got)[0].Workload != "n1" || len((*got)[0].Attached) != 1 {
 		t.Fatalf("reports %+v", *got)
 	}
-	wantProblem(t, report(e, "Bearer secret", `{"podUid":`), 400, "bad-request")
+	// httptest's RemoteAddr is 192.0.2.1:1234: an empty ReachAddress takes its host.
+	if (*got)[0].ReachAddress != "192.0.2.1" {
+		t.Fatalf("reach address %q, want 192.0.2.1", (*got)[0].ReachAddress)
+	}
+	report(e, "Bearer "+testToken, `{"workload":"n1","reachAddress":"198.51.100.4"}`)
+	if len(*got) != 2 || (*got)[1].ReachAddress != "198.51.100.4" {
+		t.Fatalf("a reported reach address was replaced: %+v", *got)
+	}
+	wantProblem(t, report(e, "Bearer "+testToken, `{"podUid":`), 400, "bad-request")
 }
 
 func TestAgentEndpointNotPublic(t *testing.T) {
-	e, _ := agentEnv(t, tokenSource{token: "secret"})
-	rec := e.do("POST", device.AgentReportPath, strings.NewReader(`{}`), "Authorization", "Bearer secret")
+	e, _ := agentEnv(t, testToken)
+	rec := e.do("POST", device.AgentReportPath, strings.NewReader(`{}`), "Authorization", "Bearer "+testToken)
 	if rec.Code == 200 {
 		t.Fatal("agent endpoint served on the public handler")
 	}
