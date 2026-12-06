@@ -135,7 +135,7 @@ fi
 # DIAG (temporary, revert): host-side view of PID 1 if the stop hangs.
 dpid=$(docker inspect -f '{{.State.Pid}}' "$device")
 (
-	sleep 5
+	timeout 5 docker wait "$device" >/dev/null 2>&1 && exit 0
 	echo "=== DIAG 5s into stop, pid $dpid running=$(docker inspect -f '{{.State.Running}}' "$device" 2>&1)"
 	sudo cat /proc/$dpid/comm
 	sudo grep -E 'State|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt' /proc/$dpid/status
