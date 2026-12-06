@@ -23,6 +23,11 @@
   ],
   "packageRules": [
     {
+      "description": "The example manifests run Pagewire's own images on :main, whose digest moves with every merge; pinning it here would open a PR after each merge, which itself moves the digest again",
+      "matchPackageNames": ["/^ghcr\\.io/thephaseless/pagewire(-|$)/"],
+      "enabled": false
+    },
+    {
       "description": "Actions, Dockerfile base images and upstream pins change what CI runs and what the images contain: review every update. Their own group, so the preset's automerged group keeps automerging dev tooling.",
       "matchManagers": ["github-actions", "dockerfile", "custom.regex"],
       "groupName": "CI actions, base images and upstreams",
