@@ -26,7 +26,7 @@
 # Upstreams are built by commit; the Renovate comment keeps the release tag or branch.
 ARG IPP_USB_COMMIT=057c7ac8739e557d12796378f3c180136cb3e274 # renovate: datasource=github-tags depName=OpenPrinting/ipp-usb currentValue=0.9.34
 ARG AIRSANE_COMMIT=e96627ae7a85e700fbb353b23deacfba868869ad # renovate: datasource=github-tags depName=SimulPiscator/AirSane currentValue=v0.4.16
-ARG PAPPL_COMMIT=6db8e137557ad84662e78d24fdb2a591c621f4ac # renovate: datasource=github-tags depName=michaelrsweet/pappl currentValue=v1.4.12
+ARG PAPPL_COMMIT=33e5c2fd340d4b65631e60df235ae744551df8d5 # renovate: datasource=github-tags depName=michaelrsweet/pappl currentValue=v1.4.13
 ARG PAPPL_RETROFIT_COMMIT=9f0d34031e0a1c16acb58c2dffc1413bc8f6b497 # renovate: datasource=github-tags depName=OpenPrinting/pappl-retrofit currentValue=1.0b3
 ARG PS_PRINTER_APP_COMMIT=5ce06c52f8a3a00420587f885e7eb4a238d586ee # renovate: datasource=git-refs depName=https://github.com/OpenPrinting/ps-printer-app currentValue=master
 ARG HPLIP_PRINTER_APP_COMMIT=90478d9edd063df2756e1a1045aaf1bc4012e3f5 # renovate: datasource=git-refs depName=https://github.com/OpenPrinting/hplip-printer-app currentValue=master
@@ -81,7 +81,7 @@ RUN git init -q . \
  && grep -q 'DefaultPathLocalQuirksDir = "/etc/ipp-usb/quirks"' paths.go \
  && grep -q 'AuthOpsConfig' auth.go
 
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS airsane
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS airsane
 ARG BUILDKIT_SBOM_SCAN_STAGE=true
 ARG AIRSANE_COMMIT
 RUN apt-get update \
@@ -114,7 +114,7 @@ RUN git init -q . \
 # filter chain runs in a child process of its own, so two jobs printing at once no longer reap
 # each other's filters and hang (pappl-retrofit issue 36). pappl-base tests it with
 # images/driver/filter-chain-test.c.
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS pappl-base
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS pappl-base
 ARG BUILDKIT_SBOM_SCAN_STAGE=true
 ARG PAPPL_COMMIT
 ARG PAPPL_RETROFIT_COMMIT
@@ -321,7 +321,7 @@ RUN mkdir -p /out/licenses/c/musl /out/licenses/c/libjpeg-turbo /out/licenses/c/
 # The image's base and every bundle's: dbus, avahi, the SANE backends, ippeveprinter, CUPS
 # (for its usb, socket and ipp backends; cupsd is never started), the libraries PAPPL and
 # pappl-retrofit link against, PAPPL itself and s6. Each <family>-full installs on top of it.
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS base
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG MESSAGEBUS_UID
 ARG AVAHI_UID
@@ -403,7 +403,7 @@ RUN mkdir -p /usr/share/pagewire \
 
 # The sane-backends .desc files of the installed version: pixma, epson2 and others
 # hard-code their USB IDs, which only these files list (the image has no /usr/share/doc).
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS sane-desc
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS sane-desc
 RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
  && apt-get update \
  && apt-get install -y --no-install-recommends bzip2 xz-utils
@@ -1020,7 +1020,7 @@ FROM lists-${SOURCES_LISTS} AS lists
 
 # Corresponding source: the union of the package lists, plus git archives of the pinned
 # commits of everything built from source, the patches and the build files.
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS sources-fetch
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS sources-fetch
 # docker-clean turns apt's binary caches off; without them each apt-get call below takes 10 times as long.
 RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
  && rm -f /etc/apt/apt.conf.d/docker-clean
