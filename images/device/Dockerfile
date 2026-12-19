@@ -51,7 +51,7 @@ ARG MESSAGEBUS_UID=101
 ARG AVAHI_UID=102
 ARG NONROOT_UID=65532
 
-FROM golang:1.27.1-trixie@sha256:8f58fd67ea075142d947a60e0caa4317746a55118d312f027793d382c7741734 AS ipp-usb
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS ipp-usb
 ARG BUILDKIT_SBOM_SCAN_STAGE=true
 ARG IPP_USB_COMMIT
 RUN apt-get update \
@@ -288,7 +288,7 @@ RUN cd /usr/local \
  && test -x bin/legacy-printer-app && test -s share/legacy-printer-app/testpage.pdf
 
 # The pagewire binary for the agent: the panel image's go stage (root Dockerfile), without the UI.
-FROM golang:1.27.1-alpine@sha256:8a5910f31396cd4d89662f56c68b3ae31d374308270a1c3bd96672ee5ed43414 AS go
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS go
 ARG BUILDKIT_SBOM_SCAN_STAGE=true
 RUN apk add --no-cache build-base pkgconf libjpeg-turbo-dev libjpeg-turbo-static libjpeg-turbo-doc libpng-dev libpng-static zlib-static
 # cmd/go uses only the first word of $PKG_CONFIG, so --static goes through a wrapper
@@ -764,7 +764,7 @@ RUN printf '%s\n' "${SOURCES_REF}" > /usr/share/pagewire/driver-legacy/SOURCES
 
 # The bundles: what each <family>-full adds over base. driverfarm delta fails when a family's
 # apt run changed a file of base (see its message and CONTRIBUTING).
-FROM golang:1.27.1-trixie@sha256:8f58fd67ea075142d947a60e0caa4317746a55118d312f027793d382c7741734 AS driverfarm-tool
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS driverfarm-tool
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY tools/driverfarm/ tools/driverfarm/
@@ -956,7 +956,7 @@ ENTRYPOINT ["/usr/local/lib/pagewire/init"]
 EXPOSE 8001-8005 8090 8631 60000-60009 5353/udp
 
 # The SANE USB index (internal/catalog/sane-usb.tsv) from the device image's backends.
-FROM golang:1.27.1-trixie@sha256:8f58fd67ea075142d947a60e0caa4317746a55118d312f027793d382c7741734 AS sane-index-build
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS sane-index-build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY tools/saneindex/ tools/saneindex/
@@ -973,7 +973,7 @@ COPY --from=sane-index-build /out/ /
 
 
 # The driver index (internal/catalog/drivers.tsv.gz) from the five families' driver lists.
-FROM golang:1.27.1-trixie@sha256:8f58fd67ea075142d947a60e0caa4317746a55118d312f027793d382c7741734 AS driver-index-build
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS driver-index-build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY tools/driverindex/ tools/driverindex/
