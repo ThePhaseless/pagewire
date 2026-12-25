@@ -83,7 +83,7 @@ func envFlags(fl *flag.FlagSet, vars ...[]envVar) func(string) string {
 
 // agentCmd runs `agent prepare|run` (C2).
 func agentCmd(ctx context.Context, args []string) error {
-	if len(args) == 0 {
+	if len(args) < 1 { // not == 0: gosec G602 misreads that guard, securego/gosec#1877
 		return errors.New(strings.TrimSpace(agentUsage))
 	}
 

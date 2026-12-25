@@ -454,8 +454,7 @@ function Addresses({ label, values }: { label: string; values: string[] }) {
 const osKeys = ["windows", "apple", "android", "linux"] as const;
 
 type ConnectProps =
-  | { kind: "printer"; connect: PrinterConnect }
-  | { kind: "scanner"; connect: ScannerConnect };
+  { kind: "printer"; connect: PrinterConnect } | { kind: "scanner"; connect: ScannerConnect };
 
 /** How to reach this one device from a phone or computer: its steps and its own addresses. */
 function Connect(props: ConnectProps) {
