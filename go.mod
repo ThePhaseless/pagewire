@@ -6,7 +6,7 @@ ignore ./ui/node_modules
 
 require (
 	github.com/OpenPrinting/go-mfp v0.0.0-20261123173030-b3cc636803df
-	github.com/OpenPrinting/goipp v1.2.1-0.20260630192304-61012e2ae9bf
+	github.com/OpenPrinting/goipp v1.3.0
 	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-playground/validator/v10 v10.30.6
@@ -18,7 +18,7 @@ require (
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/sys v0.51.0
-	oras.land/oras-go/v2 v2.7.0
+	oras.land/oras-go/v2 v2.7.1
 )
 
 require (
