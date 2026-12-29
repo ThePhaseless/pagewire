@@ -1,7 +1,7 @@
 cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMTw=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
-github.com/OpenPrinting/go-mfp v0.0.0-20261123173030-b3cc636803df h1:oxDUNvWLgAVOi48ui+KiROywmzibi9ShlTgFlufS21g=
-github.com/OpenPrinting/go-mfp v0.0.0-20261123173030-b3cc636803df/go.mod h1:Js3xBhysr67Jsoq/Wi/XPLdu2ZjvsZ9/DPjWDITHmYk=
+github.com/OpenPrinting/go-mfp v0.0.0-20261225141545-f9278feb0c04 h1:eo/JWdWelZVXWVXxnP4Wd6mKabFNJZ2QyAXB+QP8M6Q=
+github.com/OpenPrinting/go-mfp v0.0.0-20261225141545-f9278feb0c04/go.mod h1:mZ7Ng0JEWoV/KK8zwCrlHTgr7+B+h0EZkcIzUSjDobY=
 github.com/OpenPrinting/goipp v1.3.0 h1:v39dKOMsspwjQYFK8Vof2oid2teVGUSfl33TX9b/sAk=
 github.com/OpenPrinting/goipp v1.3.0/go.mod h1:ot2iw+QF7fVLaX+55JUNlF5YSDNiXVo2LRAv21iGcQI=
 github.com/ProtonMail/go-crypto v1.5.2 h1:cucYnvqcY7UOXVD//mSyjeaPY0SSN3v5cDkYPxumINk=

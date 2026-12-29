@@ -5,7 +5,7 @@ go 1.27
 ignore ./ui/node_modules
 
 require (
-	github.com/OpenPrinting/go-mfp v0.0.0-20261123173030-b3cc636803df
+	github.com/OpenPrinting/go-mfp v0.0.0-20261225141545-f9278feb0c04
 	github.com/OpenPrinting/goipp v1.3.0
 	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/fsnotify/fsnotify v1.10.1
